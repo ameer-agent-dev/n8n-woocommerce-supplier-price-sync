@@ -1,0 +1,9 @@
+flowchart TD
+    A["Supplier Email IMAP or Webhook Upload"] --> B["Parse CSV or PDF via doc-parser and Live ECB FX"]
+    B --> C{"Feed Sanity Gate"}
+    C -->|Over 20% Row Drop or Over 5% Bad Prices| D["Abort Batch with Zero WooCommerce Writes"]
+    C -->|Feed Healthy| E["Diff Against WooCommerce Catalog and Margin Floors"]
+    E --> F["Archive Diff CSV to MinIO and Request Human Approval"]
+    F -->|Approve Safe Only or Approve All| G["Snapshot Current WooCommerce Prices to MinIO"]
+    G --> H["Push Only regular_price and stock_quantity with 429 Retries"]
+    H --> I["1-Click Rollback Endpoint Restores Pre-Update Snapshot"]

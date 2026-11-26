@@ -9,6 +9,10 @@ WORKDIR /app
 
 COPY tests/mock_woo_api.py /app/mock_woo_api.py
 
+RUN useradd --create-home --shell /usr/sbin/nologin appuser && chown -R appuser:appuser /app
+
+USER appuser
+
 EXPOSE 8107
 
 CMD ["python", "/app/mock_woo_api.py"]

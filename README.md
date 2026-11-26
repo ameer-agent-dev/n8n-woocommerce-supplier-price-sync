@@ -21,17 +21,15 @@ This workflow ingests CSV and PDF price sheets from email or webhook, converts f
 
 ## How It Works
 
-```mermaid
-flowchart TD
-    A["Supplier Email (IMAP) or Webhook Upload"] --> B["Parse CSV or PDF via doc-parser + Live ECB FX Conversion"]
-    B --> C{"Feed Sanity Gate"}
-    C -->|">20% Row Drop or >5% Bad Prices"| D["Abort Batch with Zero WooCommerce Writes"]
-    C -->|"Feed Healthy"| E["Diff Against WooCommerce Catalog and Margin Floors"]
-    E --> F["Archive Diff CSV to MinIO and Request Human Approval"]
-    F -->|"Approve Safe Only or Approve All"| G["Snapshot Current WooCommerce Prices to MinIO"]
-    G --> H["Push Only regular_price & stock_quantity with 429 Retries"]
-    H --> I["1-Click Rollback Endpoint Restores Exact Pre-Update Snapshot"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+    <img alt="Architecture Diagram" src="docs/architecture-light.svg" width="100%">
+  </picture>
+</p>
+
+*Source: [docs/architecture.mmd](docs/architecture.mmd)*
 
 - **Circuit-breaker sanity gate:** Automatically aborts the entire import with zero catalog writes if a supplier feed drops more than 20% of its rows compared to the previous batch or contains more than 5% invalid/zero prices.
 - **Live FX and margin protection:** Converts supplier EUR/GBP costs using the free Frankfurter ECB API, flags >15% cost spikes or margin-floor breaches, and lets merchandisers approve safe SKUs while holding risky ones.
