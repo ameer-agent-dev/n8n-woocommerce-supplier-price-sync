@@ -25,6 +25,11 @@ real Frankfurter FX rates, real MinIO object keys, and real Postgres & WooCommer
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _HelperPath
+if str(_HelperPath(__file__).resolve().parent) not in _sys.path:
+    _sys.path.insert(0, str(_HelperPath(__file__).resolve().parent))
+import _env_helpers as _envh
 import base64
 import datetime as dt
 import json
@@ -77,15 +82,8 @@ def _http_json(
 
 
 def _psql(sql: str, db: str = "n8n_portfolio", tuples_only: bool = True) -> str:
-    """Execute SQL inside shared-postgres via WSL2 docker exec (zero Windows psycopg2 needed)."""
-    flags = ["-U", "n8n_admin", "-d", db, "-v", "ON_ERROR_STOP=1"]
-    if tuples_only:
-        flags.extend(["-t", "-A"])
-    cmd = ["wsl", "-d", "Ubuntu", "--", "docker", "exec", "-i", "shared-postgres", "psql", *flags]
-    proc = subprocess.run(cmd, input=sql, text=True, capture_output=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"psql failed ({proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout.strip()
+    """Execute SQL inside PostgreSQL via Docker."""
+    return _envh.psql_exec(sql, default_container="p07-postgres", db=db, tuples_only=tuples_only)
 
 
 def _psql_json(sql: str, db: str = "n8n_portfolio") -> list[dict[str, Any]]:
@@ -97,21 +95,9 @@ def _psql_json(sql: str, db: str = "n8n_portfolio") -> list[dict[str, Any]]:
 
 
 def _minio_object_exists(bucket: str, key: str) -> bool:
-    safe_path = f"/data/{bucket}/{key}".replace("..", "")
-    cmd = [
-        "wsl",
-        "-d",
-        "Ubuntu",
-        "--",
-        "docker",
-        "exec",
-        "shared-minio",
-        "sh",
-        "-c",
-        f"test -e '{safe_path}' && echo FOUND || echo MISSING",
-    ]
-    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
-    return "FOUND" in proc.stdout
+    """Verify object exists in MinIO via authenticated S3 HTTP HEAD."""
+    exists, _ = _envh.s3_head_object(bucket, key)
+    return exists
 
 
 def _get_woo_catalog() -> dict[str, dict[str, Any]]:

@@ -1,1242 +1,1184 @@
-Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
-Acquiring database migration lock...
-[
-  {
-    "updatedAt": "2026-11-26T16:16:50.058Z",
-    "createdAt": "2026-11-26T16:10:53.151Z",
-    "id": "uH5B3Z6uZpHoO4gK",
-    "name": "Stage Margin Diffs and Handle HITL Approval",
-    "description": "Diffs landed costs against WooCommerce catalog and cost history, flags margin breaches and >15% spikes, archives diff CSV to MinIO, and handles /webhook/p07/approve and p07/approve-form.",
-    "active": true,
-    "isArchived": false,
-    "nodes": [
-      {
-        "id": "f825d97f-fd22-42da-9119-f2a9b10db5e6",
-        "name": "When Called to Stage Margin Diff",
-        "type": "n8n-nodes-base.executeWorkflowTrigger",
-        "typeVersion": 1.3,
-        "position": [
-          0,
-          0
-        ],
-        "parameters": {
-          "inputSource": "workflowInputs",
-          "workflowInputs": {
-            "values": [
-              {
-                "name": "batch_id",
-                "type": "string"
-              },
-              {
-                "name": "supplier_code",
-                "type": "string"
-              },
-              {
-                "name": "supplier_name",
-                "type": "string"
-              },
-              {
-                "name": "source_filename",
-                "type": "string"
-              },
-              {
-                "name": "feed_format",
-                "type": "string"
-              },
-              {
-                "name": "source_currency",
-                "type": "string"
-              },
-              {
-                "name": "fx_rate",
-                "type": "number"
-              },
-              {
-                "name": "fx_date",
-                "type": "string"
-              },
-              {
-                "name": "prior_row_count",
-                "type": "number"
-              },
-              {
-                "name": "incoming_row_count",
-                "type": "number"
-              },
-              {
-                "name": "target_markup_pct",
-                "type": "number"
-              },
-              {
-                "name": "min_margin_pct",
-                "type": "number"
-              },
-              {
-                "name": "max_cost_spike_pct",
-                "type": "number"
-              },
-              {
-                "name": "normalized_rows_json",
-                "type": "string"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "id": "f5eb8bf7-3832-48f0-be63-53ae0e49be04",
-        "name": "Load Prior SKU Cost History",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          272,
-          128
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) AS history_rows FROM (SELECT DISTINCT ON (sku) sku, to_char(landed_cost_usd, 'FM999999990.00') AS prior_landed_cost_usd FROM proj07_woo.sku_cost_history WHERE supplier_code = $1 ORDER BY sku, recorded_at DESC, id DESC) t",
-          "options": {
-            "queryReplacement": "={{ [$('When Called to Stage Margin Diff').first().json.supplier_code] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "5e4c82c3-6b96-4a99-884f-4c8da521969d",
-        "name": "Fetch Live WooCommerce Catalog",
-        "type": "n8n-nodes-base.httpRequest",
-        "typeVersion": 4.5,
-        "position": [
-          496,
-          128
-        ],
-        "parameters": {
-          "method": "GET",
-          "url": "={{ ($env.WOO_API_BASE_URL || 'http://proj07-mock-woo:8107') + '/wp-json/wc/v3/products?per_page=100' }}",
-          "options": {
-            "timeout": 15000
-          }
-        },
-        "retryOnFail": true,
-        "maxTries": 3,
-        "waitBetweenTries": 1000
-      },
-      {
-        "id": "149f3c6c-73df-4ae2-b3e7-3a49fcb1fb59",
-        "name": "Compute Margin Diff and Risk Flags",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          720,
-          128
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const req = $('When Called to Stage Margin Diff').first().json || {};\nconst histRow = $('Load Prior SKU Cost History').first().json || {};\nconst histList = Array.isArray(histRow.history_rows) ? histRow.history_rows : [];\nconst rawWoo = $input.all().map((i) => i.json);\nconst catalog = (rawWoo.length === 1 && Array.isArray(rawWoo[0].body))\n  ? rawWoo[0].body\n  : rawWoo.filter((p) => p && p.id !== undefined);\n\nlet incomingRows = [];\ntry {\n  const parsed = JSON.parse(String(req.normalized_rows_json || '[]'));\n  if (Array.isArray(parsed)) incomingRows = parsed;\n} catch (e) {\n  incomingRows = [];\n}\n\nconst wooBySku = new Map();\nfor (const p of catalog) {\n  if (p.sku) wooBySku.set(String(p.sku).trim().toUpperCase(), p);\n}\n\nconst priorBySku = new Map();\nfor (const h of histList) {\n  if (h && h.sku) priorBySku.set(String(h.sku).trim().toUpperCase(), Number(h.prior_landed_cost_usd || 0));\n}\n\nconst round2 = (n) => (Math.round(Number(n) * 100) / 100).toFixed(2);\nconst csvEsc = (v) => '\"' + String(v ?? '').replace(/\"/g, '\"\"') + '\"';\n\nconst batchId = String(req.batch_id || ('BATCH-' + $execution.id)).trim();\nconst supplierCode = String(req.supplier_code || 'UNKNOWN').trim();\nconst targetMarkupPct = Number(req.target_markup_pct || 90);\nconst minMarginPct = Number(req.min_margin_pct || 25);\nconst maxCostSpikePct = Number(req.max_cost_spike_pct || 15);\nconst fxRate = Number(req.fx_rate || 1);\nconst sourceCurrency = String(req.source_currency || 'EUR');\nconst diffCsvKey = 'diffs/' + batchId.replace(/[^A-Za-z0-9_-]/g, '_') + '_diff.csv';\n\nconst stagedRows = [];\nlet safeCount = 0;\nlet flaggedCount = 0;\n\nconst csvLines = [\n  'batch_id,supplier_code,woo_product_id,sku,raw_cost,currency,fx_rate,prior_cost_usd,new_cost_usd,cost_change_pct,current_woo_price,proposed_woo_price,current_stock,proposed_stock,margin_at_current_price_pct,risk_status,risk_reason'\n];\n\nfor (const r of incomingRows) {\n  const sku = String(r.sku || '').trim().toUpperCase();\n  const woo = wooBySku.get(sku);\n  if (!woo) continue;\n\n  const wooProductId = Number(woo.id);\n  const currentWooPrice = Number(woo.regular_price || 0);\n  const currentStock = Math.trunc(Number(woo.stock_quantity || 0));\n  const newLandedCost = Number(r.landed_cost_usd || 0);\n  const priorLandedCost = priorBySku.has(sku) ? priorBySku.get(sku) : newLandedCost;\n  const costChangePct = priorLandedCost > 0 ? ((newLandedCost - priorLandedCost) / priorLandedCost) * 100 : 0;\n  const marginAtCurrentPct = currentWooPrice > 0 ? ((currentWooPrice - newLandedCost) / currentWooPrice) * 100 : -100;\n  const proposedWooPrice = Math.round(newLandedCost * (1 + targetMarkupPct / 100) * 100) / 100;\n  const proposedMarginPct = proposedWooPrice > 0 ? ((proposedWooPrice - newLandedCost) / proposedWooPrice) * 100 : 0;\n  const proposedStock = Math.max(0, Math.trunc(Number(r.stock_quantity || 0)));\n\n  const isSpike = costChangePct > maxCostSpikePct;\n  const isNegativeMargin = marginAtCurrentPct < 0;\n  const isMarginBreach = marginAtCurrentPct < minMarginPct;\n\n  let riskStatus = 'SAFE';\n  const reasons = [];\n  if (isSpike) reasons.push('Cost spike +' + round2(costChangePct) + '% > ' + round2(maxCostSpikePct) + '% limit');\n  if (isNegativeMargin) reasons.push('Negative margin ' + round2(marginAtCurrentPct) + '% at current Woo price $' + round2(currentWooPrice));\n  else if (isMarginBreach) reasons.push('Margin ' + round2(marginAtCurrentPct) + '% < ' + round2(minMarginPct) + '% floor');\n\n  if (isSpike && isMarginBreach) riskStatus = 'SPIKE_AND_MARGIN_BREACH';\n  else if (isNegativeMargin) riskStatus = 'NEGATIVE_MARGIN';\n  else if (isMarginBreach) riskStatus = 'MARGIN_BREACH';\n  else if (isSpike) riskStatus = 'COST_SPIKE';\n\n  if (riskStatus === 'SAFE') safeCount++;\n  else flaggedCount++;\n\n  const rowObj = {\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    woo_product_id: wooProductId,\n    sku,\n    product_name: String(woo.name || r.product_name || sku),\n    source_currency: sourceCurrency,\n    raw_cost: round2(r.raw_cost),\n    fx_rate: fxRate.toFixed(6),\n    prior_landed_cost_usd: round2(priorLandedCost),\n    new_landed_cost_usd: round2(newLandedCost),\n    cost_change_pct: round2(costChangePct),\n    current_woo_price: round2(currentWooPrice),\n    proposed_woo_price: round2(proposedWooPrice),\n    current_stock: currentStock,\n    proposed_stock: proposedStock,\n    margin_at_current_price_pct: round2(marginAtCurrentPct),\n    proposed_margin_pct: round2(proposedMarginPct),\n    risk_status: riskStatus,\n    risk_reason: reasons.join('; '),\n    minio_diff_csv_key: diffCsvKey\n  };\n  stagedRows.push(rowObj);\n\n  csvLines.push([\n    csvEsc(rowObj.batch_id),\n    csvEsc(rowObj.supplier_code),\n    rowObj.woo_product_id,\n    csvEsc(rowObj.sku),\n    rowObj.raw_cost,\n    csvEsc(rowObj.source_currency),\n    rowObj.fx_rate,\n    rowObj.prior_landed_cost_usd,\n    rowObj.new_landed_cost_usd,\n    rowObj.cost_change_pct,\n    rowObj.current_woo_price,\n    rowObj.proposed_woo_price,\n    rowObj.current_stock,\n    rowObj.proposed_stock,\n    rowObj.margin_at_current_price_pct,\n    csvEsc(rowObj.risk_status),\n    csvEsc(rowObj.risk_reason)\n  ].join(','));\n}\n\nreturn [{\n  json: {\n    snapshot_id: 'STAGED-' + batchId.replace(/[^A-Za-z0-9_-]/g, '_'),\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    supplier_name: String(req.supplier_name || supplierCode),\n    source_filename: String(req.source_filename || ''),\n    feed_format: String(req.feed_format || 'CSV'),\n    source_currency: sourceCurrency,\n    fx_rate: fxRate.toFixed(6),\n    fx_date: String(req.fx_date || ''),\n    prior_row_count: Math.trunc(Number(req.prior_row_count || 0)),\n    incoming_row_count: Math.trunc(Number(req.incoming_row_count || stagedRows.length)),\n    safe_sku_count: safeCount,\n    flagged_sku_count: flaggedCount,\n    minio_diff_csv_key: diffCsvKey,\n    diff_csv_content: csvLines.join('\\n') + '\\n',\n    staged_rows: stagedRows,\n    staged_rows_json: JSON.stringify(stagedRows),\n    staging_execution_id: String($execution.id || '')\n  }\n}];"
-        }
-      },
-      {
-        "id": "36cc1722-abd2-44c8-9dd6-0a6cbfbccdd0",
-        "name": "Upload Staged Diff CSV to MinIO",
-        "type": "n8n-nodes-base.s3",
-        "typeVersion": 1,
-        "position": [
-          800,
-          128
-        ],
-        "parameters": {
-          "resource": "file",
-          "operation": "upload",
-          "bucketName": "woo-snapshots",
-          "binaryData": false,
-          "fileName": "={{ $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key }}",
-          "fileContent": "={{ $('Compute Margin Diff and Risk Flags').first().json.diff_csv_content }}"
-        },
-        "credentials": {
-          "s3": {
-            "id": "cred_shared_minio_s3_01",
-            "name": "Shared MinIO S3"
-          }
-        },
-        "retryOnFail": true,
-        "maxTries": 2,
-        "waitBetweenTries": 1000
-      },
-      {
-        "id": "61d68a28-4ff2-484d-b07c-b58b40bc2c64",
-        "name": "Persist Staged Diffs and Snapshot in Postgres",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          1024,
-          128
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "WITH ins_snap AS (INSERT INTO proj07_woo.import_snapshots (snapshot_id, batch_id, supplier_code, source_filename, feed_format, status, fx_currency, fx_rate, fx_date, incoming_row_count, prior_row_count, safe_sku_count, flagged_sku_count, minio_bucket, minio_diff_csv_key, metadata) VALUES ($1, $2, $3, $4, $5, 'staged_pending_hitl', $6, $7::numeric(12,6), $8, $9::integer, $10::integer, $11::integer, $12::integer, 'woo-snapshots', $13, $14::jsonb) ON CONFLICT (snapshot_id) DO UPDATE SET status = EXCLUDED.status, safe_sku_count = EXCLUDED.safe_sku_count, flagged_sku_count = EXCLUDED.flagged_sku_count, minio_diff_csv_key = EXCLUDED.minio_diff_csv_key RETURNING snapshot_id, batch_id), ins_diffs AS (INSERT INTO proj07_woo.staged_price_diffs (batch_id, supplier_code, woo_product_id, sku, product_name, source_currency, raw_cost, fx_rate, prior_landed_cost_usd, new_landed_cost_usd, cost_change_pct, current_woo_price, proposed_woo_price, current_stock, proposed_stock, margin_at_current_price_pct, proposed_margin_pct, risk_status, risk_reason, approval_status, minio_diff_csv_key) SELECT x.batch_id, x.supplier_code, x.woo_product_id::integer, x.sku, x.product_name, x.source_currency, x.raw_cost::numeric(12,2), x.fx_rate::numeric(12,6), x.prior_landed_cost_usd::numeric(12,2), x.new_landed_cost_usd::numeric(12,2), x.cost_change_pct::numeric(12,2), x.current_woo_price::numeric(12,2), x.proposed_woo_price::numeric(12,2), x.current_stock::integer, x.proposed_stock::integer, x.margin_at_current_price_pct::numeric(12,2), x.proposed_margin_pct::numeric(12,2), x.risk_status, x.risk_reason, 'pending_hitl', x.minio_diff_csv_key FROM jsonb_to_recordset($15::jsonb) AS x(batch_id text, supplier_code text, woo_product_id integer, sku text, product_name text, source_currency text, raw_cost text, fx_rate text, prior_landed_cost_usd text, new_landed_cost_usd text, cost_change_pct text, current_woo_price text, proposed_woo_price text, current_stock integer, proposed_stock integer, margin_at_current_price_pct text, proposed_margin_pct text, risk_status text, risk_reason text, minio_diff_csv_key text) ON CONFLICT (batch_id, sku) DO UPDATE SET proposed_woo_price = EXCLUDED.proposed_woo_price, proposed_stock = EXCLUDED.proposed_stock, risk_status = EXCLUDED.risk_status, risk_reason = EXCLUDED.risk_reason, approval_status = 'pending_hitl', updated_at = NOW() RETURNING sku) SELECT (SELECT snapshot_id FROM ins_snap LIMIT 1) AS snapshot_id, $2::text AS batch_id, (SELECT COUNT(*)::integer FROM ins_diffs) AS staged_count",
-          "options": {
-            "queryReplacement": "={{ [$('Compute Margin Diff and Risk Flags').first().json.snapshot_id, $('Compute Margin Diff and Risk Flags').first().json.batch_id, $('Compute Margin Diff and Risk Flags').first().json.supplier_code, $('Compute Margin Diff and Risk Flags').first().json.source_filename, $('Compute Margin Diff and Risk Flags').first().json.feed_format, $('Compute Margin Diff and Risk Flags').first().json.source_currency, $('Compute Margin Diff and Risk Flags').first().json.fx_rate, $('Compute Margin Diff and Risk Flags').first().json.fx_date, $('Compute Margin Diff and Risk Flags').first().json.incoming_row_count, $('Compute Margin Diff and Risk Flags').first().json.prior_row_count, $('Compute Margin Diff and Risk Flags').first().json.safe_sku_count, $('Compute Margin Diff and Risk Flags').first().json.flagged_sku_count, $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key, JSON.stringify({ staging_execution_id: $('Compute Margin Diff and Risk Flags').first().json.staging_execution_id }), $('Compute Margin Diff and Risk Flags').first().json.staged_rows_json] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "367b4564-006c-4c55-8852-2c11fb5e0231",
-        "name": "Dispatch HITL Approval Card to Sink",
-        "type": "n8n-nodes-base.httpRequest",
-        "typeVersion": 4.5,
-        "position": [
-          1248,
-          128
-        ],
-        "parameters": {
-          "method": "POST",
-          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
-          "sendBody": true,
-          "contentType": "json",
-          "specifyBody": "json",
-          "jsonBody": "={{ JSON.stringify({ event: 'woo_hitl_approval_requested', project: 'proj07_woo', batch_id: $('Compute Margin Diff and Risk Flags').first().json.batch_id, supplier_code: $('Compute Margin Diff and Risk Flags').first().json.supplier_code, supplier_name: $('Compute Margin Diff and Risk Flags').first().json.supplier_name, feed_format: $('Compute Margin Diff and Risk Flags').first().json.feed_format, source_currency: $('Compute Margin Diff and Risk Flags').first().json.source_currency, fx_rate: $('Compute Margin Diff and Risk Flags').first().json.fx_rate, fx_date: $('Compute Margin Diff and Risk Flags').first().json.fx_date, safe_sku_count: $('Compute Margin Diff and Risk Flags').first().json.safe_sku_count, flagged_sku_count: $('Compute Margin Diff and Risk Flags').first().json.flagged_sku_count, minio_bucket: 'woo-snapshots', minio_diff_csv_key: $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key, actions: ['Approve Safe Updates Only', 'Approve All', 'Abort'], approve_webhook: 'http://localhost:5678/webhook/p07/approve', approve_form: 'http://localhost:5678/form/p07/approve-form', staging_execution_id: $('Compute Margin Diff and Risk Flags').first().json.staging_execution_id, timestamp: $now.toISO() }) }}",
-          "options": {
-            "timeout": 6000
-          }
-        },
-        "onError": "continueRegularOutput"
-      },
-      {
-        "id": "fbfb1d96-2d7b-4acb-82ac-3a5ac647e5da",
-        "name": "Return HITL Staging Summary",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          1472,
-          128
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const d = $('Compute Margin Diff and Risk Flags').first().json;\nreturn [{\n  json: {\n    ok: true,\n    status: 'staged_pending_hitl',\n    batch_id: d.batch_id,\n    supplier_code: d.supplier_code,\n    supplier_name: d.supplier_name,\n    source_filename: d.source_filename,\n    feed_format: d.feed_format,\n    source_currency: d.source_currency,\n    fx_rate: Number(d.fx_rate),\n    fx_date: d.fx_date,\n    incoming_row_count: d.incoming_row_count,\n    safe_sku_count: d.safe_sku_count,\n    flagged_sku_count: d.flagged_sku_count,\n    minio_bucket: 'woo-snapshots',\n    minio_diff_csv_key: d.minio_diff_csv_key,\n    approve_webhook: 'http://localhost:5678/webhook/p07/approve',\n    approve_form: 'http://localhost:5678/form/p07/approve-form',\n    staged_rows: d.staged_rows,\n    staging_execution_id: d.staging_execution_id\n  }\n}];"
-        }
-      },
-      {
-        "id": "b30a30f8-3e93-4737-b778-b619dc452bc6",
-        "name": "Receive HITL Approval Webhook",
-        "type": "n8n-nodes-base.webhook",
-        "typeVersion": 2.2,
-        "position": [
-          0,
-          592
-        ],
-        "parameters": {
-          "httpMethod": "POST",
-          "path": "p07/approve",
-          "authentication": "none",
-          "responseMode": "responseNode"
-        },
-        "webhookId": "35a48130-d3aa-4c5c-b19f-53f05a835845"
-      },
-      {
-        "id": "e562eafd-338d-4e93-9e22-e08f9466c0a0",
-        "name": "Validate HITL Approval Payload",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          224,
-          592
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const body = $('Receive HITL Approval Webhook').first().json.body || {};\nconst batchId = String(body.batch_id || '').trim();\nconst rawDec = String(body.decision || body.action || '').trim().toLowerCase();\nconst actor = String(body.actor || 'ops-approver').trim();\n\nlet decision = '';\nif (rawDec === 'approve_safe' || rawDec === 'approve safe updates only' || rawDec === 'safe_only') {\n  decision = 'approve_safe';\n} else if (rawDec === 'approve_all' || rawDec === 'approve all') {\n  decision = 'approve_all';\n} else if (rawDec === 'abort' || rawDec === 'reject' || rawDec === 'cancel') {\n  decision = 'abort';\n}\n\nconst valid = batchId.length > 0 && decision.length > 0;\nreturn [{\n  json: {\n    valid,\n    batch_id: batchId,\n    decision,\n    raw_decision: String(body.decision || body.action || ''),\n    actor,\n    approval_execution_id: String($execution.id || '')\n  }\n}];"
-        }
-      },
-      {
-        "id": "3931d6ec-b9a8-4c3b-a35d-75eb85fe1663",
-        "name": "Is HITL Approval Valid",
-        "type": "n8n-nodes-base.if",
-        "typeVersion": 2.2,
-        "position": [
-          448,
-          592
-        ],
-        "parameters": {
-          "conditions": {
-            "options": {
-              "caseSensitive": true,
-              "leftValue": "",
-              "typeValidation": "strict"
+{
+  "name": "[WooCommerce Price Sync] 3. Margin Diff & Approval Staging",
+  "description": "Diffs landed costs against WooCommerce catalog and cost history, flags margin breaches and >15% spikes, archives diff CSV to MinIO, and handles /webhook/p07/approve and p07/approve-form.",
+  "active": false,
+  "nodes": [
+    {
+      "id": "f825d97f-fd22-42da-9119-f2a9b10db5e6",
+      "name": "When Called to Stage Margin Diff",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "batch_id",
+              "type": "string"
             },
-            "conditions": [
-              {
-                "leftValue": "={{ Boolean($('Validate HITL Approval Payload').first().json.valid) }}",
-                "operator": {
-                  "type": "boolean",
-                  "operation": "true"
-                }
-              }
-            ],
-            "combinator": "and"
-          }
-        }
-      },
-      {
-        "id": "b7ca5a0f-0332-46c8-88da-67f9266f1e75",
-        "name": "Fetch Staged Diffs from Postgres",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          672,
-          496
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "SELECT r.bid AS requested_batch_id, (s.batch_id IS NOT NULL) AS found, s.batch_id, s.supplier_code, s.status AS snapshot_status, COALESCE(s.incoming_row_count, 0)::integer AS incoming_row_count, COALESCE((SELECT jsonb_agg(jsonb_build_object('woo_product_id', d.woo_product_id, 'sku', d.sku, 'product_name', d.product_name, 'source_currency', d.source_currency, 'raw_cost', to_char(d.raw_cost, 'FM999999990.00'), 'fx_rate', d.fx_rate::text, 'new_landed_cost_usd', to_char(d.new_landed_cost_usd, 'FM999999990.00'), 'current_woo_price', to_char(d.current_woo_price, 'FM999999990.00'), 'proposed_woo_price', to_char(d.proposed_woo_price, 'FM999999990.00'), 'current_stock', d.current_stock, 'proposed_stock', d.proposed_stock, 'risk_status', d.risk_status, 'risk_reason', d.risk_reason) ORDER BY d.woo_product_id) FROM proj07_woo.staged_price_diffs d WHERE d.batch_id = r.bid), '[]'::jsonb) AS diffs_json FROM (SELECT $1::text AS bid) r LEFT JOIN LATERAL (SELECT batch_id, supplier_code, status, incoming_row_count FROM proj07_woo.import_snapshots WHERE batch_id = r.bid ORDER BY id DESC LIMIT 1) s ON TRUE",
-          "options": {
-            "queryReplacement": "={{ [$('Validate HITL Approval Payload').first().json.batch_id] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        },
-        "onError": "continueErrorOutput"
-      },
-      {
-        "id": "37174803-1bfb-4fc0-b3d5-6bfad02cf895",
-        "name": "Is Staged Batch Found",
-        "type": "n8n-nodes-base.if",
-        "typeVersion": 2.2,
-        "position": [
-          896,
-          416
-        ],
-        "parameters": {
-          "conditions": {
-            "options": {
-              "caseSensitive": true,
-              "leftValue": "",
-              "typeValidation": "strict"
+            {
+              "name": "supplier_code",
+              "type": "string"
             },
-            "conditions": [
-              {
-                "leftValue": "={{ Boolean($('Fetch Staged Diffs from Postgres').first().json.found) }}",
-                "operator": {
-                  "type": "boolean",
-                  "operation": "true"
-                }
-              }
-            ],
-            "combinator": "and"
-          }
-        }
-      },
-      {
-        "id": "21214138-5ead-41ef-a5e1-ed7aff8a0c50",
-        "name": "Is Abort Decision",
-        "type": "n8n-nodes-base.if",
-        "typeVersion": 2.2,
-        "position": [
-          1120,
-          320
-        ],
-        "parameters": {
-          "conditions": {
-            "options": {
-              "caseSensitive": true,
-              "leftValue": "",
-              "typeValidation": "strict"
+            {
+              "name": "supplier_name",
+              "type": "string"
             },
-            "conditions": [
-              {
-                "leftValue": "={{ $('Validate HITL Approval Payload').first().json.decision }}",
-                "operator": {
-                  "type": "string",
-                  "operation": "equals"
-                },
-                "rightValue": "abort"
-              }
-            ],
-            "combinator": "and"
-          }
-        }
-      },
-      {
-        "id": "2fb487f3-be0a-4b07-9c35-096f394dc90e",
-        "name": "Mark Staged Batch Aborted",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          1392,
-          352
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "WITH u1 AS (UPDATE proj07_woo.import_snapshots SET status = 'aborted_hitl', decision = 'abort', decided_by = $2 WHERE batch_id = $1 RETURNING batch_id), u2 AS (UPDATE proj07_woo.staged_price_diffs SET approval_status = 'aborted', updated_at = NOW() WHERE batch_id = $1 RETURNING sku) SELECT $1::text AS batch_id, 'aborted_hitl'::text AS status, (SELECT COUNT(*)::integer FROM u2) AS aborted_sku_count",
-          "options": {
-            "queryReplacement": "={{ [$('Validate HITL Approval Payload').first().json.batch_id, $('Validate HITL Approval Payload').first().json.actor] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "c0acc9ff-acac-4469-9bb7-5bc2a7197c1e",
-        "name": "Notify HITL Abort to Sink",
-        "type": "n8n-nodes-base.httpRequest",
-        "typeVersion": 4.5,
-        "position": [
-          1616,
-          352
-        ],
-        "parameters": {
-          "method": "POST",
-          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
-          "sendBody": true,
-          "contentType": "json",
-          "specifyBody": "json",
-          "jsonBody": "={{ JSON.stringify({ event: 'woo_hitl_batch_aborted', project: 'proj07_woo', batch_id: $('Validate HITL Approval Payload').first().json.batch_id, decision: 'abort', actor: $('Validate HITL Approval Payload').first().json.actor, woo_writes: 0, timestamp: $now.toISO() }) }}",
-          "options": {
-            "timeout": 6000
-          }
-        },
-        "onError": "continueRegularOutput"
-      },
-      {
-        "id": "4fa398ce-a4c2-4869-bb60-f4280603db79",
-        "name": "Respond HITL Aborted",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1.5,
-        "position": [
-          1840,
-          352
-        ],
-        "parameters": {
-          "respondWith": "json",
-          "responseBody": "={{ JSON.stringify({ ok: true, status: 'aborted_hitl', batch_id: $('Validate HITL Approval Payload').first().json.batch_id, decision: 'abort', actor: $('Validate HITL Approval Payload').first().json.actor, pushed_sku_count: 0, approval_execution_id: String($execution.id) }) }}",
-          "options": {
-            "responseCode": 200
-          }
-        }
-      },
-      {
-        "id": "15e246c0-6965-46c8-9aab-ea1c84c6015c",
-        "name": "Select Approved SKUs for Batch Push",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          1504,
-          416
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const req = $('Validate HITL Approval Payload').first().json;\nconst batch = $('Fetch Staged Diffs from Postgres').first().json;\nconst diffs = Array.isArray(batch.diffs_json) ? batch.diffs_json : [];\n\nconst approved = [];\nconst skipped = [];\nfor (const d of diffs) {\n  if (req.decision === 'approve_all' || d.risk_status === 'SAFE') {\n    approved.push(d);\n  } else {\n    skipped.push({ sku: d.sku, woo_product_id: d.woo_product_id, risk_status: d.risk_status, risk_reason: d.risk_reason });\n  }\n}\n\nreturn [{\n  json: {\n    batch_id: batch.batch_id,\n    supplier_code: batch.supplier_code,\n    decision: req.decision,\n    actor: req.actor,\n    incoming_row_count: Number(batch.incoming_row_count || diffs.length),\n    approved_count: approved.length,\n    skipped_sku_count: skipped.length,\n    skipped_skus: skipped,\n    updates_json: JSON.stringify(approved),\n    approval_execution_id: req.approval_execution_id\n  }\n}];"
-        }
-      },
-      {
-        "id": "ff1a611f-822d-4826-b430-a74c7dabf9ea",
-        "name": "Invoke WooCommerce Batch Pusher",
-        "type": "n8n-nodes-base.executeWorkflow",
-        "typeVersion": 1.4,
-        "position": [
-          1872,
-          416
-        ],
-        "parameters": {
-          "source": "database",
-          "workflowId": {
-            "__rl": true,
-            "mode": "id",
-            "value": "l3PNvQJpHlbKpkf7"
-          },
-          "mode": "once",
-          "options": {
-            "waitForSubWorkflow": true
-          },
-          "workflowInputs": {
-            "mappingMode": "defineBelow",
-            "value": {
-              "batch_id": "={{ $('Select Approved SKUs for Batch Push').first().json.batch_id }}",
-              "supplier_code": "={{ $('Select Approved SKUs for Batch Push').first().json.supplier_code }}",
-              "decision": "={{ $('Select Approved SKUs for Batch Push').first().json.decision }}",
-              "actor": "={{ $('Select Approved SKUs for Batch Push').first().json.actor }}",
-              "incoming_row_count": "={{ Number($('Select Approved SKUs for Batch Push').first().json.incoming_row_count || 0) }}",
-              "skipped_sku_count": "={{ Number($('Select Approved SKUs for Batch Push').first().json.skipped_sku_count || 0) }}",
-              "updates_json": "={{ $('Select Approved SKUs for Batch Push').first().json.updates_json }}"
+            {
+              "name": "source_filename",
+              "type": "string"
             },
-            "schema": [
-              {
-                "id": "batch_id",
-                "displayName": "batch_id",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "supplier_code",
-                "displayName": "supplier_code",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "decision",
-                "displayName": "decision",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "actor",
-                "displayName": "actor",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "incoming_row_count",
-                "displayName": "incoming_row_count",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "number"
-              },
-              {
-                "id": "skipped_sku_count",
-                "displayName": "skipped_sku_count",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "number"
-              },
-              {
-                "id": "updates_json",
-                "displayName": "updates_json",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              }
-            ]
-          }
-        },
-        "onError": "continueErrorOutput"
-      },
-      {
-        "id": "45133ea5-d644-4f00-89ba-c6d36c016f13",
-        "name": "Respond HITL Approval Push Result",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1.5,
-        "position": [
-          2096,
-          368
-        ],
-        "parameters": {
-          "respondWith": "json",
-          "responseBody": "={{ JSON.stringify({ ok: Boolean($('Invoke WooCommerce Batch Pusher').first().json.ok), status: $('Invoke WooCommerce Batch Pusher').first().json.status || 'pushed_safe_only', batch_id: $('Select Approved SKUs for Batch Push').first().json.batch_id, decision: $('Select Approved SKUs for Batch Push').first().json.decision, actor: $('Select Approved SKUs for Batch Push').first().json.actor, snapshot_id: $('Invoke WooCommerce Batch Pusher').first().json.snapshot_id || '', minio_bucket: 'woo-snapshots', minio_snapshot_key: $('Invoke WooCommerce Batch Pusher').first().json.minio_snapshot_key || '', pushed_sku_count: Number($('Invoke WooCommerce Batch Pusher').first().json.pushed_sku_count || 0), skipped_sku_count: Number($('Select Approved SKUs for Batch Push').first().json.skipped_sku_count || 0), skipped_skus: $('Select Approved SKUs for Batch Push').first().json.skipped_skus || [], updated_products: $('Invoke WooCommerce Batch Pusher').first().json.updated_products || [], error: $('Invoke WooCommerce Batch Pusher').first().json.error || '', pusher_execution_id: $('Invoke WooCommerce Batch Pusher').first().json.pusher_execution_id || '', approval_execution_id: String($execution.id) }) }}",
-          "options": {
-            "responseCode": "={{ $('Invoke WooCommerce Batch Pusher').first().json.ok === false ? 502 : 200 }}"
-          }
-        }
-      },
-      {
-        "id": "e5bb20b7-1c8e-4b17-bde2-418d0ba43c0a",
-        "name": "Respond Staged Batch Not Found",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1.5,
-        "position": [
-          1120,
-          592
-        ],
-        "parameters": {
-          "respondWith": "json",
-          "responseBody": "={{ JSON.stringify({ ok: false, error: 'not_found', message: 'Staged batch not found: ' + $('Validate HITL Approval Payload').first().json.batch_id }) }}",
-          "options": {
-            "responseCode": 404
-          }
-        }
-      },
-      {
-        "id": "31435959-4734-4edd-8cd4-b84568d8a986",
-        "name": "Respond Approval Validation Error",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1.5,
-        "position": [
-          672,
-          688
-        ],
-        "parameters": {
-          "respondWith": "json",
-          "responseBody": "={{ JSON.stringify({ ok: false, error: 'validation_error', message: 'Provide batch_id and decision (Approve Safe Updates Only | Approve All | Abort)', request_schema: { batch_id: 'string (required)', decision: 'Approve Safe Updates Only | Approve All | Abort', actor: 'string (optional)' } }) }}",
-          "options": {
-            "responseCode": 400
-          }
-        }
-      },
-      {
-        "id": "3da4cf2f-cd53-490e-9f92-633d2dae5ee4",
-        "name": "Respond Approval Execution Error",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1.5,
-        "position": [
-          2096,
-          688
-        ],
-        "parameters": {
-          "respondWith": "json",
-          "responseBody": "={{ JSON.stringify({ ok: false, error: 'approval_execution_error', message: String($json.error || $json.message || 'HITL approval execution failed'), approval_execution_id: String($execution.id) }) }}",
-          "options": {
-            "responseCode": 500
-          }
-        }
-      },
-      {
-        "id": "5a27ddea-0041-40f1-8ff8-136e3a4282bb",
-        "name": "WooCommerce Price Guard HITL Form",
-        "type": "n8n-nodes-base.formTrigger",
-        "typeVersion": 2.6,
-        "position": [
-          0,
-          1008
-        ],
-        "parameters": {
-          "formTitle": "WooCommerce Supplier Price Diff Approval",
-          "formDescription": "Review staged supplier price/stock diffs and select safe-only push, full push, or abort.",
-          "formFields": {
-            "values": [
-              {
-                "fieldLabel": "Batch ID",
-                "fieldName": "batch_id",
-                "fieldType": "text",
-                "placeholder": "BATCH-EURO_PARTS_DE-...",
-                "requiredField": true
-              },
-              {
-                "fieldLabel": "Approval Decision",
-                "fieldName": "decision",
-                "fieldType": "dropdown",
-                "requiredField": true,
-                "fieldOptions": {
-                  "values": [
-                    {
-                      "option": "Approve Safe Updates Only"
-                    },
-                    {
-                      "option": "Approve All"
-                    },
-                    {
-                      "option": "Abort"
-                    }
-                  ]
-                }
-              },
-              {
-                "fieldLabel": "Approver Name",
-                "fieldName": "actor",
-                "fieldType": "text",
-                "placeholder": "e.g. ops-lead",
-                "requiredField": true
-              }
-            ]
-          },
-          "options": {
-            "path": "p07/approve-form",
-            "appendAttribution": false,
-            "buttonLabel": "Execute Decision"
-          }
-        },
-        "webhookId": "febc3125-1350-4c22-9310-8399a3bd2678"
-      },
-      {
-        "id": "5d7f47c8-7cfb-4f3d-8aee-121b4a70a43e",
-        "name": "Load Staged Batch for Form",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          224,
-          1008
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "SELECT (s.batch_id IS NOT NULL) AS found, s.batch_id, s.supplier_code, COALESCE(s.incoming_row_count, 0)::integer AS incoming_row_count, COALESCE((SELECT jsonb_agg(jsonb_build_object('woo_product_id', d.woo_product_id, 'sku', d.sku, 'source_currency', d.source_currency, 'raw_cost', to_char(d.raw_cost, 'FM999999990.00'), 'fx_rate', d.fx_rate::text, 'new_landed_cost_usd', to_char(d.new_landed_cost_usd, 'FM999999990.00'), 'proposed_woo_price', to_char(d.proposed_woo_price, 'FM999999990.00'), 'proposed_stock', d.proposed_stock, 'risk_status', d.risk_status) ORDER BY d.woo_product_id) FROM proj07_woo.staged_price_diffs d WHERE d.batch_id = r.bid), '[]'::jsonb) AS diffs_json FROM (SELECT $1::text AS bid) r LEFT JOIN LATERAL (SELECT batch_id, supplier_code, incoming_row_count FROM proj07_woo.import_snapshots WHERE batch_id = r.bid ORDER BY id DESC LIMIT 1) s ON TRUE",
-          "options": {
-            "queryReplacement": "={{ [String($json.batch_id || $json['Batch ID'] || '').trim()] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "89ac7bd1-1eb3-47a5-a59c-ef4444bb8397",
-        "name": "Prepare Form Decision Payload",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          448,
-          1008
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const form = $('WooCommerce Price Guard HITL Form').first().json || {};\nconst batch = $('Load Staged Batch for Form').first().json || {};\nconst rawDec = String(form.decision || form['Approval Decision'] || 'Abort').trim().toLowerCase();\nconst decision = rawDec.includes('all') ? 'approve_all' : (rawDec.includes('safe') ? 'approve_safe' : 'abort');\nconst diffs = Array.isArray(batch.diffs_json) ? batch.diffs_json : [];\nconst approved = decision === 'abort' ? [] : diffs.filter((d) => decision === 'approve_all' || d.risk_status === 'SAFE');\nreturn [{\n  json: {\n    should_push: Boolean(batch.found) && decision !== 'abort',\n    batch_id: String(batch.batch_id || form.batch_id || form['Batch ID'] || '').trim(),\n    supplier_code: String(batch.supplier_code || 'UNKNOWN'),\n    decision,\n    actor: String(form.actor || form['Approver Name'] || 'form-user').trim(),\n    incoming_row_count: Number(batch.incoming_row_count || diffs.length),\n    skipped_sku_count: Math.max(0, diffs.length - approved.length),\n    updates_json: JSON.stringify(approved)\n  }\n}];"
-        }
-      },
-      {
-        "id": "04812ab9-d87d-4977-858f-6f790f6b4eda",
-        "name": "Is Form Decision Approved",
-        "type": "n8n-nodes-base.if",
-        "typeVersion": 2.2,
-        "position": [
-          672,
-          1008
-        ],
-        "parameters": {
-          "conditions": {
-            "options": {
-              "caseSensitive": true,
-              "leftValue": "",
-              "typeValidation": "strict"
+            {
+              "name": "feed_format",
+              "type": "string"
             },
-            "conditions": [
-              {
-                "leftValue": "={{ Boolean($('Prepare Form Decision Payload').first().json.should_push) }}",
-                "operator": {
-                  "type": "boolean",
-                  "operation": "true"
-                }
-              }
-            ],
-            "combinator": "and"
-          }
-        }
-      },
-      {
-        "id": "c6a8cc5b-1098-4016-8a5b-e65b3c404cec",
-        "name": "Invoke Woo Batch Pusher (Form)",
-        "type": "n8n-nodes-base.executeWorkflow",
-        "typeVersion": 1.4,
-        "position": [
-          896,
-          912
-        ],
-        "parameters": {
-          "source": "database",
-          "workflowId": {
-            "__rl": true,
-            "mode": "id",
-            "value": "l3PNvQJpHlbKpkf7"
-          },
-          "mode": "once",
-          "options": {
-            "waitForSubWorkflow": true
-          },
-          "workflowInputs": {
-            "mappingMode": "defineBelow",
-            "value": {
-              "batch_id": "={{ $('Prepare Form Decision Payload').first().json.batch_id }}",
-              "supplier_code": "={{ $('Prepare Form Decision Payload').first().json.supplier_code }}",
-              "decision": "={{ $('Prepare Form Decision Payload').first().json.decision }}",
-              "actor": "={{ $('Prepare Form Decision Payload').first().json.actor }}",
-              "incoming_row_count": "={{ Number($('Prepare Form Decision Payload').first().json.incoming_row_count || 0) }}",
-              "skipped_sku_count": "={{ Number($('Prepare Form Decision Payload').first().json.skipped_sku_count || 0) }}",
-              "updates_json": "={{ $('Prepare Form Decision Payload').first().json.updates_json }}"
+            {
+              "name": "source_currency",
+              "type": "string"
             },
-            "schema": [
-              {
-                "id": "batch_id",
-                "displayName": "batch_id",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "supplier_code",
-                "displayName": "supplier_code",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "decision",
-                "displayName": "decision",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "actor",
-                "displayName": "actor",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              },
-              {
-                "id": "incoming_row_count",
-                "displayName": "incoming_row_count",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "number"
-              },
-              {
-                "id": "skipped_sku_count",
-                "displayName": "skipped_sku_count",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "number"
-              },
-              {
-                "id": "updates_json",
-                "displayName": "updates_json",
-                "required": false,
-                "defaultMatch": false,
-                "display": true,
-                "canBeUsedToMatch": true,
-                "type": "string"
-              }
-            ]
-          }
+            {
+              "name": "fx_rate",
+              "type": "number"
+            },
+            {
+              "name": "fx_date",
+              "type": "string"
+            },
+            {
+              "name": "prior_row_count",
+              "type": "number"
+            },
+            {
+              "name": "incoming_row_count",
+              "type": "number"
+            },
+            {
+              "name": "target_markup_pct",
+              "type": "number"
+            },
+            {
+              "name": "min_margin_pct",
+              "type": "number"
+            },
+            {
+              "name": "max_cost_spike_pct",
+              "type": "number"
+            },
+            {
+              "name": "normalized_rows_json",
+              "type": "string"
+            }
+          ]
         }
-      },
-      {
-        "id": "fabc6b6b-8b87-421f-b522-503c87b6c46f",
-        "name": "Mark Form Batch Aborted",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          896,
-          1104
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "UPDATE proj07_woo.import_snapshots SET status = 'aborted_hitl', decision = 'abort', decided_by = $2 WHERE batch_id = $1 RETURNING batch_id, status",
-          "options": {
-            "queryReplacement": "={{ [$('Prepare Form Decision Payload').first().json.batch_id, $('Prepare Form Decision Payload').first().json.actor] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      }
-    ],
-    "connections": {
-      "When Called to Stage Margin Diff": {
-        "main": [
-          [
-            {
-              "node": "Load Prior SKU Cost History",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Load Prior SKU Cost History": {
-        "main": [
-          [
-            {
-              "node": "Fetch Live WooCommerce Catalog",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Fetch Live WooCommerce Catalog": {
-        "main": [
-          [
-            {
-              "node": "Compute Margin Diff and Risk Flags",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Compute Margin Diff and Risk Flags": {
-        "main": [
-          [
-            {
-              "node": "Upload Staged Diff CSV to MinIO",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Upload Staged Diff CSV to MinIO": {
-        "main": [
-          [
-            {
-              "node": "Persist Staged Diffs and Snapshot in Postgres",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Persist Staged Diffs and Snapshot in Postgres": {
-        "main": [
-          [
-            {
-              "node": "Dispatch HITL Approval Card to Sink",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Dispatch HITL Approval Card to Sink": {
-        "main": [
-          [
-            {
-              "node": "Return HITL Staging Summary",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Receive HITL Approval Webhook": {
-        "main": [
-          [
-            {
-              "node": "Validate HITL Approval Payload",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Validate HITL Approval Payload": {
-        "main": [
-          [
-            {
-              "node": "Is HITL Approval Valid",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Is HITL Approval Valid": {
-        "main": [
-          [
-            {
-              "node": "Fetch Staged Diffs from Postgres",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Respond Approval Validation Error",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Fetch Staged Diffs from Postgres": {
-        "main": [
-          [
-            {
-              "node": "Is Staged Batch Found",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Respond Approval Execution Error",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Is Staged Batch Found": {
-        "main": [
-          [
-            {
-              "node": "Is Abort Decision",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Respond Staged Batch Not Found",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Is Abort Decision": {
-        "main": [
-          [
-            {
-              "node": "Mark Staged Batch Aborted",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Select Approved SKUs for Batch Push",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Mark Staged Batch Aborted": {
-        "main": [
-          [
-            {
-              "node": "Notify HITL Abort to Sink",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Notify HITL Abort to Sink": {
-        "main": [
-          [
-            {
-              "node": "Respond HITL Aborted",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Select Approved SKUs for Batch Push": {
-        "main": [
-          [
-            {
-              "node": "Invoke WooCommerce Batch Pusher",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Invoke WooCommerce Batch Pusher": {
-        "main": [
-          [
-            {
-              "node": "Respond HITL Approval Push Result",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Respond Approval Execution Error",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "WooCommerce Price Guard HITL Form": {
-        "main": [
-          [
-            {
-              "node": "Load Staged Batch for Form",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Load Staged Batch for Form": {
-        "main": [
-          [
-            {
-              "node": "Prepare Form Decision Payload",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Prepare Form Decision Payload": {
-        "main": [
-          [
-            {
-              "node": "Is Form Decision Approved",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Is Form Decision Approved": {
-        "main": [
-          [
-            {
-              "node": "Invoke Woo Batch Pusher (Form)",
-              "type": "main",
-              "index": 0
-            }
-          ],
-          [
-            {
-              "node": "Mark Form Batch Aborted",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
       }
     },
-    "settings": {
-      "executionOrder": "v1",
-      "availableInMCP": true,
-      "errorWorkflow": "l3PNvQJpHlbKpkf7"
-    },
-    "staticData": null,
-    "meta": {
-      "aiBuilderAssisted": true,
-      "builderVariant": "mcp"
-    },
-    "nodeGroups": [
-      {
-        "id": "7e4903b1-80eb-472f-a0c3-66ce62af2fbf",
-        "name": "Compute Margin Diffs",
-        "nodeIds": [
-          "f5eb8bf7-3832-48f0-be63-53ae0e49be04",
-          "5e4c82c3-6b96-4a99-884f-4c8da521969d",
-          "149f3c6c-73df-4ae2-b3e7-3a49fcb1fb59"
-        ],
-        "description": "Compares incoming landed costs against Woo catalog and cost history, flagging spikes and margin breaches."
+    {
+      "id": "f5eb8bf7-3832-48f0-be63-53ae0e49be04",
+      "name": "Load Prior SKU Cost History",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        272,
+        128
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) AS history_rows FROM (SELECT DISTINCT ON (sku) sku, to_char(landed_cost_usd, 'FM999999990.00') AS prior_landed_cost_usd FROM proj07_woo.sku_cost_history WHERE supplier_code = $1 ORDER BY sku, recorded_at DESC, id DESC) t",
+        "options": {
+          "queryReplacement": "={{ [$('When Called to Stage Margin Diff').first().json.supplier_code] }}"
+        }
       },
-      {
-        "id": "3a4f0267-32c8-4636-b811-3698f0a79931",
-        "name": "Stage Diff CSV and HITL Card",
-        "nodeIds": [
-          "36cc1722-abd2-44c8-9dd6-0a6cbfbccdd0",
-          "61d68a28-4ff2-484d-b07c-b58b40bc2c64",
-          "367b4564-006c-4c55-8852-2c11fb5e0231",
-          "fbfb1d96-2d7b-4acb-82ac-3a5ac647e5da"
-        ],
-        "description": "Archives diff CSV to MinIO woo-snapshots, persists staged rows in Postgres, and dispatches HITL card."
-      },
-      {
-        "id": "8a268792-7005-43c2-8d0c-22cb145eda5a",
-        "name": "Abort Staged Batch",
-        "nodeIds": [
-          "2fb487f3-be0a-4b07-9c35-096f394dc90e",
-          "c0acc9ff-acac-4469-9bb7-5bc2a7197c1e",
-          "4fa398ce-a4c2-4869-bb60-f4280603db79"
-        ],
-        "description": "Marks staged batch aborted with zero WooCommerce writes and sends abort confirmation."
-      }
-    ],
-    "pinData": null,
-    "versionId": "b0772144-40ca-4f77-a00d-c6e17008373f",
-    "activeVersionId": "b0772144-40ca-4f77-a00d-c6e17008373f",
-    "versionCounter": 2,
-    "triggerCount": 2,
-    "sourceWorkflowId": null,
-    "tags": [
-      {
-        "updatedAt": "2026-11-26T04:00:15.445Z",
-        "createdAt": "2026-11-26T04:00:15.445Z",
-        "id": "xPDPA8oc8k6z2tyT",
-        "name": "subworkflow"
-      },
-      {
-        "updatedAt": "2026-11-26T16:04:04.813Z",
-        "createdAt": "2026-11-26T16:04:04.813Z",
-        "id": "E67HyUYoDxr9XW3D",
-        "name": "proj07"
-      },
-      {
-        "updatedAt": "2026-11-26T16:04:04.830Z",
-        "createdAt": "2026-11-26T16:04:04.830Z",
-        "id": "bOn4ETAVAOduaNwT",
-        "name": "woocommerce"
-      },
-      {
-        "updatedAt": "2026-11-26T16:16:50.032Z",
-        "createdAt": "2026-11-26T16:16:50.032Z",
-        "id": "KAuP9xLGxBtpCK8b",
-        "name": "hitl-staging"
-      }
-    ],
-    "shared": [
-      {
-        "updatedAt": "2026-11-26T16:10:53.151Z",
-        "createdAt": "2026-11-26T16:10:53.151Z",
-        "role": "workflow:owner",
-        "workflowId": "uH5B3Z6uZpHoO4gK",
-        "projectId": "xijPJHRZH6z7wTq3",
-        "project": {
-          "updatedAt": "2026-11-26T02:47:41.107Z",
-          "createdAt": "2026-11-26T02:19:55.645Z",
-          "id": "xijPJHRZH6z7wTq3",
-          "name": "ameer hamza <ameerhamza.ec+10@gmail.com>",
-          "type": "personal",
-          "icon": null,
-          "description": null,
-          "customTelemetryTags": [],
-          "creatorId": "8820c1ff-f529-4ec8-8c96-81b320d0ac54"
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
         }
       }
-    ],
-    "versionMetadata": {
-      "name": "Initial version",
-      "description": "Created with 29 nodes: When Called to Stage Margin Diff, Load Prior SKU Cost History, Fetch Live WooCommerce Catalog, Compute Margin Diff and Risk Flags, Upload Staged Diff CSV to MinIO and 24 more"
+    },
+    {
+      "id": "5e4c82c3-6b96-4a99-884f-4c8da521969d",
+      "name": "Fetch Live WooCommerce Catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        496,
+        128
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.WOO_API_BASE_URL || 'http://proj07-mock-woo:8107') + '/wp-json/wc/v3/products?per_page=100' }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "149f3c6c-73df-4ae2-b3e7-3a49fcb1fb59",
+      "name": "Compute Margin Diff and Risk Flags",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        128
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const req = $('When Called to Stage Margin Diff').first().json || {};\nconst histRow = $('Load Prior SKU Cost History').first().json || {};\nconst histList = Array.isArray(histRow.history_rows) ? histRow.history_rows : [];\nconst rawWoo = $input.all().map((i) => i.json);\nconst catalog = (rawWoo.length === 1 && Array.isArray(rawWoo[0].body))\n  ? rawWoo[0].body\n  : rawWoo.filter((p) => p && p.id !== undefined);\n\nlet incomingRows = [];\ntry {\n  const parsed = JSON.parse(String(req.normalized_rows_json || '[]'));\n  if (Array.isArray(parsed)) incomingRows = parsed;\n} catch (e) {\n  incomingRows = [];\n}\n\nconst wooBySku = new Map();\nfor (const p of catalog) {\n  if (p.sku) wooBySku.set(String(p.sku).trim().toUpperCase(), p);\n}\n\nconst priorBySku = new Map();\nfor (const h of histList) {\n  if (h && h.sku) priorBySku.set(String(h.sku).trim().toUpperCase(), Number(h.prior_landed_cost_usd || 0));\n}\n\nconst round2 = (n) => (Math.round(Number(n) * 100) / 100).toFixed(2);\nconst csvEsc = (v) => '\"' + String(v ?? '').replace(/\"/g, '\"\"') + '\"';\n\nconst batchId = String(req.batch_id || ('BATCH-' + $execution.id)).trim();\nconst supplierCode = String(req.supplier_code || 'UNKNOWN').trim();\nconst targetMarkupPct = Number(req.target_markup_pct || 90);\nconst minMarginPct = Number(req.min_margin_pct || 25);\nconst maxCostSpikePct = Number(req.max_cost_spike_pct || 15);\nconst fxRate = Number(req.fx_rate || 1);\nconst sourceCurrency = String(req.source_currency || 'EUR');\nconst diffCsvKey = 'diffs/' + batchId.replace(/[^A-Za-z0-9_-]/g, '_') + '_diff.csv';\n\nconst stagedRows = [];\nlet safeCount = 0;\nlet flaggedCount = 0;\n\nconst csvLines = [\n  'batch_id,supplier_code,woo_product_id,sku,raw_cost,currency,fx_rate,prior_cost_usd,new_cost_usd,cost_change_pct,current_woo_price,proposed_woo_price,current_stock,proposed_stock,margin_at_current_price_pct,risk_status,risk_reason'\n];\n\nfor (const r of incomingRows) {\n  const sku = String(r.sku || '').trim().toUpperCase();\n  const woo = wooBySku.get(sku);\n  if (!woo) continue;\n\n  const wooProductId = Number(woo.id);\n  const currentWooPrice = Number(woo.regular_price || 0);\n  const currentStock = Math.trunc(Number(woo.stock_quantity || 0));\n  const newLandedCost = Number(r.landed_cost_usd || 0);\n  const priorLandedCost = priorBySku.has(sku) ? priorBySku.get(sku) : newLandedCost;\n  const costChangePct = priorLandedCost > 0 ? ((newLandedCost - priorLandedCost) / priorLandedCost) * 100 : 0;\n  const marginAtCurrentPct = currentWooPrice > 0 ? ((currentWooPrice - newLandedCost) / currentWooPrice) * 100 : -100;\n  const proposedWooPrice = Math.round(newLandedCost * (1 + targetMarkupPct / 100) * 100) / 100;\n  const proposedMarginPct = proposedWooPrice > 0 ? ((proposedWooPrice - newLandedCost) / proposedWooPrice) * 100 : 0;\n  const proposedStock = Math.max(0, Math.trunc(Number(r.stock_quantity || 0)));\n\n  const isSpike = costChangePct > maxCostSpikePct;\n  const isNegativeMargin = marginAtCurrentPct < 0;\n  const isMarginBreach = marginAtCurrentPct < minMarginPct;\n\n  let riskStatus = 'SAFE';\n  const reasons = [];\n  if (isSpike) reasons.push('Cost spike +' + round2(costChangePct) + '% > ' + round2(maxCostSpikePct) + '% limit');\n  if (isNegativeMargin) reasons.push('Negative margin ' + round2(marginAtCurrentPct) + '% at current Woo price $' + round2(currentWooPrice));\n  else if (isMarginBreach) reasons.push('Margin ' + round2(marginAtCurrentPct) + '% < ' + round2(minMarginPct) + '% floor');\n\n  if (isSpike && isMarginBreach) riskStatus = 'SPIKE_AND_MARGIN_BREACH';\n  else if (isNegativeMargin) riskStatus = 'NEGATIVE_MARGIN';\n  else if (isMarginBreach) riskStatus = 'MARGIN_BREACH';\n  else if (isSpike) riskStatus = 'COST_SPIKE';\n\n  if (riskStatus === 'SAFE') safeCount++;\n  else flaggedCount++;\n\n  const rowObj = {\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    woo_product_id: wooProductId,\n    sku,\n    product_name: String(woo.name || r.product_name || sku),\n    source_currency: sourceCurrency,\n    raw_cost: round2(r.raw_cost),\n    fx_rate: fxRate.toFixed(6),\n    prior_landed_cost_usd: round2(priorLandedCost),\n    new_landed_cost_usd: round2(newLandedCost),\n    cost_change_pct: round2(costChangePct),\n    current_woo_price: round2(currentWooPrice),\n    proposed_woo_price: round2(proposedWooPrice),\n    current_stock: currentStock,\n    proposed_stock: proposedStock,\n    margin_at_current_price_pct: round2(marginAtCurrentPct),\n    proposed_margin_pct: round2(proposedMarginPct),\n    risk_status: riskStatus,\n    risk_reason: reasons.join('; '),\n    minio_diff_csv_key: diffCsvKey\n  };\n  stagedRows.push(rowObj);\n\n  csvLines.push([\n    csvEsc(rowObj.batch_id),\n    csvEsc(rowObj.supplier_code),\n    rowObj.woo_product_id,\n    csvEsc(rowObj.sku),\n    rowObj.raw_cost,\n    csvEsc(rowObj.source_currency),\n    rowObj.fx_rate,\n    rowObj.prior_landed_cost_usd,\n    rowObj.new_landed_cost_usd,\n    rowObj.cost_change_pct,\n    rowObj.current_woo_price,\n    rowObj.proposed_woo_price,\n    rowObj.current_stock,\n    rowObj.proposed_stock,\n    rowObj.margin_at_current_price_pct,\n    csvEsc(rowObj.risk_status),\n    csvEsc(rowObj.risk_reason)\n  ].join(','));\n}\n\nreturn [{\n  json: {\n    snapshot_id: 'STAGED-' + batchId.replace(/[^A-Za-z0-9_-]/g, '_'),\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    supplier_name: String(req.supplier_name || supplierCode),\n    source_filename: String(req.source_filename || ''),\n    feed_format: String(req.feed_format || 'CSV'),\n    source_currency: sourceCurrency,\n    fx_rate: fxRate.toFixed(6),\n    fx_date: String(req.fx_date || ''),\n    prior_row_count: Math.trunc(Number(req.prior_row_count || 0)),\n    incoming_row_count: Math.trunc(Number(req.incoming_row_count || stagedRows.length)),\n    safe_sku_count: safeCount,\n    flagged_sku_count: flaggedCount,\n    minio_diff_csv_key: diffCsvKey,\n    diff_csv_content: csvLines.join('\\n') + '\\n',\n    staged_rows: stagedRows,\n    staged_rows_json: JSON.stringify(stagedRows),\n    staging_execution_id: String($execution.id || '')\n  }\n}];"
+      }
+    },
+    {
+      "id": "36cc1722-abd2-44c8-9dd6-0a6cbfbccdd0",
+      "name": "Upload Staged Diff CSV to MinIO",
+      "type": "n8n-nodes-base.s3",
+      "typeVersion": 1,
+      "position": [
+        800,
+        128
+      ],
+      "parameters": {
+        "resource": "file",
+        "operation": "upload",
+        "bucketName": "woo-snapshots",
+        "binaryData": false,
+        "fileName": "={{ $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key }}",
+        "fileContent": "={{ $('Compute Margin Diff and Risk Flags').first().json.diff_csv_content }}"
+      },
+      "credentials": {
+        "s3": {
+          "name": "MinIO S3"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "61d68a28-4ff2-484d-b07c-b58b40bc2c64",
+      "name": "Persist Staged Diffs and Snapshot in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1024,
+        128
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH ins_snap AS (INSERT INTO proj07_woo.import_snapshots (snapshot_id, batch_id, supplier_code, source_filename, feed_format, status, fx_currency, fx_rate, fx_date, incoming_row_count, prior_row_count, safe_sku_count, flagged_sku_count, minio_bucket, minio_diff_csv_key, metadata) VALUES ($1, $2, $3, $4, $5, 'staged_pending_hitl', $6, $7::numeric(12,6), $8, $9::integer, $10::integer, $11::integer, $12::integer, 'woo-snapshots', $13, $14::jsonb) ON CONFLICT (snapshot_id) DO UPDATE SET status = EXCLUDED.status, safe_sku_count = EXCLUDED.safe_sku_count, flagged_sku_count = EXCLUDED.flagged_sku_count, minio_diff_csv_key = EXCLUDED.minio_diff_csv_key RETURNING snapshot_id, batch_id), ins_diffs AS (INSERT INTO proj07_woo.staged_price_diffs (batch_id, supplier_code, woo_product_id, sku, product_name, source_currency, raw_cost, fx_rate, prior_landed_cost_usd, new_landed_cost_usd, cost_change_pct, current_woo_price, proposed_woo_price, current_stock, proposed_stock, margin_at_current_price_pct, proposed_margin_pct, risk_status, risk_reason, approval_status, minio_diff_csv_key) SELECT x.batch_id, x.supplier_code, x.woo_product_id::integer, x.sku, x.product_name, x.source_currency, x.raw_cost::numeric(12,2), x.fx_rate::numeric(12,6), x.prior_landed_cost_usd::numeric(12,2), x.new_landed_cost_usd::numeric(12,2), x.cost_change_pct::numeric(12,2), x.current_woo_price::numeric(12,2), x.proposed_woo_price::numeric(12,2), x.current_stock::integer, x.proposed_stock::integer, x.margin_at_current_price_pct::numeric(12,2), x.proposed_margin_pct::numeric(12,2), x.risk_status, x.risk_reason, 'pending_hitl', x.minio_diff_csv_key FROM jsonb_to_recordset($15::jsonb) AS x(batch_id text, supplier_code text, woo_product_id integer, sku text, product_name text, source_currency text, raw_cost text, fx_rate text, prior_landed_cost_usd text, new_landed_cost_usd text, cost_change_pct text, current_woo_price text, proposed_woo_price text, current_stock integer, proposed_stock integer, margin_at_current_price_pct text, proposed_margin_pct text, risk_status text, risk_reason text, minio_diff_csv_key text) ON CONFLICT (batch_id, sku) DO UPDATE SET proposed_woo_price = EXCLUDED.proposed_woo_price, proposed_stock = EXCLUDED.proposed_stock, risk_status = EXCLUDED.risk_status, risk_reason = EXCLUDED.risk_reason, approval_status = 'pending_hitl', updated_at = NOW() RETURNING sku) SELECT (SELECT snapshot_id FROM ins_snap LIMIT 1) AS snapshot_id, $2::text AS batch_id, (SELECT COUNT(*)::integer FROM ins_diffs) AS staged_count",
+        "options": {
+          "queryReplacement": "={{ [$('Compute Margin Diff and Risk Flags').first().json.snapshot_id, $('Compute Margin Diff and Risk Flags').first().json.batch_id, $('Compute Margin Diff and Risk Flags').first().json.supplier_code, $('Compute Margin Diff and Risk Flags').first().json.source_filename, $('Compute Margin Diff and Risk Flags').first().json.feed_format, $('Compute Margin Diff and Risk Flags').first().json.source_currency, $('Compute Margin Diff and Risk Flags').first().json.fx_rate, $('Compute Margin Diff and Risk Flags').first().json.fx_date, $('Compute Margin Diff and Risk Flags').first().json.incoming_row_count, $('Compute Margin Diff and Risk Flags').first().json.prior_row_count, $('Compute Margin Diff and Risk Flags').first().json.safe_sku_count, $('Compute Margin Diff and Risk Flags').first().json.flagged_sku_count, $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key, JSON.stringify({ staging_execution_id: $('Compute Margin Diff and Risk Flags').first().json.staging_execution_id }), $('Compute Margin Diff and Risk Flags').first().json.staged_rows_json] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "367b4564-006c-4c55-8852-2c11fb5e0231",
+      "name": "Dispatch HITL Approval Card to Sink",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1248,
+        128
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: 'woo_hitl_approval_requested', project: 'proj07_woo', batch_id: $('Compute Margin Diff and Risk Flags').first().json.batch_id, supplier_code: $('Compute Margin Diff and Risk Flags').first().json.supplier_code, supplier_name: $('Compute Margin Diff and Risk Flags').first().json.supplier_name, feed_format: $('Compute Margin Diff and Risk Flags').first().json.feed_format, source_currency: $('Compute Margin Diff and Risk Flags').first().json.source_currency, fx_rate: $('Compute Margin Diff and Risk Flags').first().json.fx_rate, fx_date: $('Compute Margin Diff and Risk Flags').first().json.fx_date, safe_sku_count: $('Compute Margin Diff and Risk Flags').first().json.safe_sku_count, flagged_sku_count: $('Compute Margin Diff and Risk Flags').first().json.flagged_sku_count, minio_bucket: 'woo-snapshots', minio_diff_csv_key: $('Compute Margin Diff and Risk Flags').first().json.minio_diff_csv_key, actions: ['Approve Safe Updates Only', 'Approve All', 'Abort'], approve_webhook: (($env.N8N_BASE_URL || $env.WEBHOOK_URL || 'http://n8n:5678').replace(/\\/+$/, '') + '/webhook/p07/approve'), approve_form: (($env.N8N_BASE_URL || $env.WEBHOOK_URL || 'http://n8n:5678').replace(/\\/+$/, '') + '/form/p07/approve-form'), staging_execution_id: $('Compute Margin Diff and Risk Flags').first().json.staging_execution_id, timestamp: $now.toISO() }) }}",
+        "options": {
+          "timeout": 6000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fbfb1d96-2d7b-4acb-82ac-3a5ac647e5da",
+      "name": "Return HITL Staging Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        128
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const d = $('Compute Margin Diff and Risk Flags').first().json;\nreturn [{\n  json: {\n    ok: true,\n    status: 'staged_pending_hitl',\n    batch_id: d.batch_id,\n    supplier_code: d.supplier_code,\n    supplier_name: d.supplier_name,\n    source_filename: d.source_filename,\n    feed_format: d.feed_format,\n    source_currency: d.source_currency,\n    fx_rate: Number(d.fx_rate),\n    fx_date: d.fx_date,\n    incoming_row_count: d.incoming_row_count,\n    safe_sku_count: d.safe_sku_count,\n    flagged_sku_count: d.flagged_sku_count,\n    minio_bucket: 'woo-snapshots',\n    minio_diff_csv_key: d.minio_diff_csv_key,\n    approve_webhook: ((typeof $env !== 'undefined' ? ($env.N8N_BASE_URL || $env.WEBHOOK_URL || 'http://n8n:5678') : 'http://n8n:5678').replace(/\\/+$/, '') + '/webhook/p07/approve'),\n    approve_form: ((typeof $env !== 'undefined' ? ($env.N8N_BASE_URL || $env.WEBHOOK_URL || 'http://n8n:5678') : 'http://n8n:5678').replace(/\\/+$/, '') + '/form/p07/approve-form'),\n    staged_rows: d.staged_rows,\n    staging_execution_id: d.staging_execution_id\n  }\n}];"
+      }
+    },
+    {
+      "id": "b30a30f8-3e93-4737-b778-b619dc452bc6",
+      "name": "Receive HITL Approval Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        592
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "p07/approve",
+        "authentication": "none",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "35a48130-d3aa-4c5c-b19f-53f05a835845"
+    },
+    {
+      "id": "e562eafd-338d-4e93-9e22-e08f9466c0a0",
+      "name": "Validate HITL Approval Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        592
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const body = $('Receive HITL Approval Webhook').first().json.body || {};\nconst batchId = String(body.batch_id || '').trim();\nconst rawDec = String(body.decision || body.action || '').trim().toLowerCase();\nconst actor = String(body.actor || 'ops-approver').trim();\n\nlet decision = '';\nif (rawDec === 'approve_safe' || rawDec === 'approve safe updates only' || rawDec === 'safe_only') {\n  decision = 'approve_safe';\n} else if (rawDec === 'approve_all' || rawDec === 'approve all') {\n  decision = 'approve_all';\n} else if (rawDec === 'abort' || rawDec === 'reject' || rawDec === 'cancel') {\n  decision = 'abort';\n}\n\nconst valid = batchId.length > 0 && decision.length > 0;\nreturn [{\n  json: {\n    valid,\n    batch_id: batchId,\n    decision,\n    raw_decision: String(body.decision || body.action || ''),\n    actor,\n    approval_execution_id: String($execution.id || '')\n  }\n}];"
+      }
+    },
+    {
+      "id": "3931d6ec-b9a8-4c3b-a35d-75eb85fe1663",
+      "name": "Is HITL Approval Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        448,
+        592
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Boolean($('Validate HITL Approval Payload').first().json.valid) }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "b7ca5a0f-0332-46c8-88da-67f9266f1e75",
+      "name": "Fetch Staged Diffs from Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        672,
+        496
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT r.bid AS requested_batch_id, (s.batch_id IS NOT NULL) AS found, s.batch_id, s.supplier_code, s.status AS snapshot_status, COALESCE(s.incoming_row_count, 0)::integer AS incoming_row_count, COALESCE((SELECT jsonb_agg(jsonb_build_object('woo_product_id', d.woo_product_id, 'sku', d.sku, 'product_name', d.product_name, 'source_currency', d.source_currency, 'raw_cost', to_char(d.raw_cost, 'FM999999990.00'), 'fx_rate', d.fx_rate::text, 'new_landed_cost_usd', to_char(d.new_landed_cost_usd, 'FM999999990.00'), 'current_woo_price', to_char(d.current_woo_price, 'FM999999990.00'), 'proposed_woo_price', to_char(d.proposed_woo_price, 'FM999999990.00'), 'current_stock', d.current_stock, 'proposed_stock', d.proposed_stock, 'risk_status', d.risk_status, 'risk_reason', d.risk_reason) ORDER BY d.woo_product_id) FROM proj07_woo.staged_price_diffs d WHERE d.batch_id = r.bid), '[]'::jsonb) AS diffs_json FROM (SELECT $1::text AS bid) r LEFT JOIN LATERAL (SELECT batch_id, supplier_code, status, incoming_row_count FROM proj07_woo.import_snapshots WHERE batch_id = r.bid ORDER BY id DESC LIMIT 1) s ON TRUE",
+        "options": {
+          "queryReplacement": "={{ [$('Validate HITL Approval Payload').first().json.batch_id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "37174803-1bfb-4fc0-b3d5-6bfad02cf895",
+      "name": "Is Staged Batch Found",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        896,
+        416
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Boolean($('Fetch Staged Diffs from Postgres').first().json.found) }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "21214138-5ead-41ef-a5e1-ed7aff8a0c50",
+      "name": "Is Abort Decision",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $('Validate HITL Approval Payload').first().json.decision }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "abort"
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "2fb487f3-be0a-4b07-9c35-096f394dc90e",
+      "name": "Mark Staged Batch Aborted",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1392,
+        352
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH u1 AS (UPDATE proj07_woo.import_snapshots SET status = 'aborted_hitl', decision = 'abort', decided_by = $2 WHERE batch_id = $1 RETURNING batch_id), u2 AS (UPDATE proj07_woo.staged_price_diffs SET approval_status = 'aborted', updated_at = NOW() WHERE batch_id = $1 RETURNING sku) SELECT $1::text AS batch_id, 'aborted_hitl'::text AS status, (SELECT COUNT(*)::integer FROM u2) AS aborted_sku_count",
+        "options": {
+          "queryReplacement": "={{ [$('Validate HITL Approval Payload').first().json.batch_id, $('Validate HITL Approval Payload').first().json.actor] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "c0acc9ff-acac-4469-9bb7-5bc2a7197c1e",
+      "name": "Notify HITL Abort to Sink",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1616,
+        352
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: 'woo_hitl_batch_aborted', project: 'proj07_woo', batch_id: $('Validate HITL Approval Payload').first().json.batch_id, decision: 'abort', actor: $('Validate HITL Approval Payload').first().json.actor, woo_writes: 0, timestamp: $now.toISO() }) }}",
+        "options": {
+          "timeout": 6000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "4fa398ce-a4c2-4869-bb60-f4280603db79",
+      "name": "Respond HITL Aborted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1840,
+        352
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, status: 'aborted_hitl', batch_id: $('Validate HITL Approval Payload').first().json.batch_id, decision: 'abort', actor: $('Validate HITL Approval Payload').first().json.actor, pushed_sku_count: 0, approval_execution_id: String($execution.id) }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "15e246c0-6965-46c8-9aab-ea1c84c6015c",
+      "name": "Select Approved SKUs for Batch Push",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1504,
+        416
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const req = $('Validate HITL Approval Payload').first().json;\nconst batch = $('Fetch Staged Diffs from Postgres').first().json;\nconst diffs = Array.isArray(batch.diffs_json) ? batch.diffs_json : [];\n\nconst approved = [];\nconst skipped = [];\nfor (const d of diffs) {\n  if (req.decision === 'approve_all' || d.risk_status === 'SAFE') {\n    approved.push(d);\n  } else {\n    skipped.push({ sku: d.sku, woo_product_id: d.woo_product_id, risk_status: d.risk_status, risk_reason: d.risk_reason });\n  }\n}\n\nreturn [{\n  json: {\n    batch_id: batch.batch_id,\n    supplier_code: batch.supplier_code,\n    decision: req.decision,\n    actor: req.actor,\n    incoming_row_count: Number(batch.incoming_row_count || diffs.length),\n    approved_count: approved.length,\n    skipped_sku_count: skipped.length,\n    skipped_skus: skipped,\n    updates_json: JSON.stringify(approved),\n    approval_execution_id: req.approval_execution_id\n  }\n}];"
+      }
+    },
+    {
+      "id": "ff1a611f-822d-4826-b430-a74c7dabf9ea",
+      "name": "Invoke WooCommerce Batch Pusher",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.4,
+      "position": [
+        1872,
+        416
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "__SUB3_WORKFLOW_ID__"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "batch_id": "={{ $('Select Approved SKUs for Batch Push').first().json.batch_id }}",
+            "supplier_code": "={{ $('Select Approved SKUs for Batch Push').first().json.supplier_code }}",
+            "decision": "={{ $('Select Approved SKUs for Batch Push').first().json.decision }}",
+            "actor": "={{ $('Select Approved SKUs for Batch Push').first().json.actor }}",
+            "incoming_row_count": "={{ Number($('Select Approved SKUs for Batch Push').first().json.incoming_row_count || 0) }}",
+            "skipped_sku_count": "={{ Number($('Select Approved SKUs for Batch Push').first().json.skipped_sku_count || 0) }}",
+            "updates_json": "={{ $('Select Approved SKUs for Batch Push').first().json.updates_json }}"
+          },
+          "schema": [
+            {
+              "id": "batch_id",
+              "displayName": "batch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "supplier_code",
+              "displayName": "supplier_code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "decision",
+              "displayName": "decision",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "actor",
+              "displayName": "actor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "incoming_row_count",
+              "displayName": "incoming_row_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "number"
+            },
+            {
+              "id": "skipped_sku_count",
+              "displayName": "skipped_sku_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "number"
+            },
+            {
+              "id": "updates_json",
+              "displayName": "updates_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "45133ea5-d644-4f00-89ba-c6d36c016f13",
+      "name": "Respond HITL Approval Push Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2096,
+        368
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: Boolean($('Invoke WooCommerce Batch Pusher').first().json.ok), status: $('Invoke WooCommerce Batch Pusher').first().json.status || 'pushed_safe_only', batch_id: $('Select Approved SKUs for Batch Push').first().json.batch_id, decision: $('Select Approved SKUs for Batch Push').first().json.decision, actor: $('Select Approved SKUs for Batch Push').first().json.actor, snapshot_id: $('Invoke WooCommerce Batch Pusher').first().json.snapshot_id || '', minio_bucket: 'woo-snapshots', minio_snapshot_key: $('Invoke WooCommerce Batch Pusher').first().json.minio_snapshot_key || '', pushed_sku_count: Number($('Invoke WooCommerce Batch Pusher').first().json.pushed_sku_count || 0), skipped_sku_count: Number($('Select Approved SKUs for Batch Push').first().json.skipped_sku_count || 0), skipped_skus: $('Select Approved SKUs for Batch Push').first().json.skipped_skus || [], updated_products: $('Invoke WooCommerce Batch Pusher').first().json.updated_products || [], error: $('Invoke WooCommerce Batch Pusher').first().json.error || '', pusher_execution_id: $('Invoke WooCommerce Batch Pusher').first().json.pusher_execution_id || '', approval_execution_id: String($execution.id) }) }}",
+        "options": {
+          "responseCode": "={{ $('Invoke WooCommerce Batch Pusher').first().json.ok === false ? 502 : 200 }}"
+        }
+      }
+    },
+    {
+      "id": "e5bb20b7-1c8e-4b17-bde2-418d0ba43c0a",
+      "name": "Respond Staged Batch Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1120,
+        592
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'not_found', message: 'Staged batch not found: ' + $('Validate HITL Approval Payload').first().json.batch_id }) }}",
+        "options": {
+          "responseCode": 404
+        }
+      }
+    },
+    {
+      "id": "31435959-4734-4edd-8cd4-b84568d8a986",
+      "name": "Respond Approval Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        672,
+        688
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'validation_error', message: 'Provide batch_id and decision (Approve Safe Updates Only | Approve All | Abort)', request_schema: { batch_id: 'string (required)', decision: 'Approve Safe Updates Only | Approve All | Abort', actor: 'string (optional)' } }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "3da4cf2f-cd53-490e-9f92-633d2dae5ee4",
+      "name": "Respond Approval Execution Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2096,
+        688
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'approval_execution_error', message: String($json.error || $json.message || 'HITL approval execution failed'), approval_execution_id: String($execution.id) }) }}",
+        "options": {
+          "responseCode": 500
+        }
+      }
+    },
+    {
+      "id": "5a27ddea-0041-40f1-8ff8-136e3a4282bb",
+      "name": "WooCommerce Price Guard HITL Form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        0,
+        1008
+      ],
+      "parameters": {
+        "formTitle": "WooCommerce Supplier Price Diff Approval",
+        "formDescription": "Review staged supplier price/stock diffs and select safe-only push, full push, or abort.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Batch ID",
+              "fieldName": "batch_id",
+              "fieldType": "text",
+              "placeholder": "BATCH-EURO_PARTS_DE-...",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Approval Decision",
+              "fieldName": "decision",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve Safe Updates Only"
+                  },
+                  {
+                    "option": "Approve All"
+                  },
+                  {
+                    "option": "Abort"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Approver Name",
+              "fieldName": "actor",
+              "fieldType": "text",
+              "placeholder": "e.g. ops-lead",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {
+          "path": "p07/approve-form",
+          "appendAttribution": false,
+          "buttonLabel": "Execute Decision"
+        }
+      },
+      "webhookId": "febc3125-1350-4c22-9310-8399a3bd2678"
+    },
+    {
+      "id": "5d7f47c8-7cfb-4f3d-8aee-121b4a70a43e",
+      "name": "Load Staged Batch for Form",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        224,
+        1008
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (s.batch_id IS NOT NULL) AS found, s.batch_id, s.supplier_code, COALESCE(s.incoming_row_count, 0)::integer AS incoming_row_count, COALESCE((SELECT jsonb_agg(jsonb_build_object('woo_product_id', d.woo_product_id, 'sku', d.sku, 'source_currency', d.source_currency, 'raw_cost', to_char(d.raw_cost, 'FM999999990.00'), 'fx_rate', d.fx_rate::text, 'new_landed_cost_usd', to_char(d.new_landed_cost_usd, 'FM999999990.00'), 'proposed_woo_price', to_char(d.proposed_woo_price, 'FM999999990.00'), 'proposed_stock', d.proposed_stock, 'risk_status', d.risk_status) ORDER BY d.woo_product_id) FROM proj07_woo.staged_price_diffs d WHERE d.batch_id = r.bid), '[]'::jsonb) AS diffs_json FROM (SELECT $1::text AS bid) r LEFT JOIN LATERAL (SELECT batch_id, supplier_code, incoming_row_count FROM proj07_woo.import_snapshots WHERE batch_id = r.bid ORDER BY id DESC LIMIT 1) s ON TRUE",
+        "options": {
+          "queryReplacement": "={{ [String($json.batch_id || $json['Batch ID'] || '').trim()] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "89ac7bd1-1eb3-47a5-a59c-ef4444bb8397",
+      "name": "Prepare Form Decision Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        1008
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const form = $('WooCommerce Price Guard HITL Form').first().json || {};\nconst batch = $('Load Staged Batch for Form').first().json || {};\nconst rawDec = String(form.decision || form['Approval Decision'] || 'Abort').trim().toLowerCase();\nconst decision = rawDec.includes('all') ? 'approve_all' : (rawDec.includes('safe') ? 'approve_safe' : 'abort');\nconst diffs = Array.isArray(batch.diffs_json) ? batch.diffs_json : [];\nconst approved = decision === 'abort' ? [] : diffs.filter((d) => decision === 'approve_all' || d.risk_status === 'SAFE');\nreturn [{\n  json: {\n    should_push: Boolean(batch.found) && decision !== 'abort',\n    batch_id: String(batch.batch_id || form.batch_id || form['Batch ID'] || '').trim(),\n    supplier_code: String(batch.supplier_code || 'UNKNOWN'),\n    decision,\n    actor: String(form.actor || form['Approver Name'] || 'form-user').trim(),\n    incoming_row_count: Number(batch.incoming_row_count || diffs.length),\n    skipped_sku_count: Math.max(0, diffs.length - approved.length),\n    updates_json: JSON.stringify(approved)\n  }\n}];"
+      }
+    },
+    {
+      "id": "04812ab9-d87d-4977-858f-6f790f6b4eda",
+      "name": "Is Form Decision Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        1008
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Boolean($('Prepare Form Decision Payload').first().json.should_push) }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "c6a8cc5b-1098-4016-8a5b-e65b3c404cec",
+      "name": "Invoke Woo Batch Pusher (Form)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.4,
+      "position": [
+        896,
+        912
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "__SUB3_WORKFLOW_ID__"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "batch_id": "={{ $('Prepare Form Decision Payload').first().json.batch_id }}",
+            "supplier_code": "={{ $('Prepare Form Decision Payload').first().json.supplier_code }}",
+            "decision": "={{ $('Prepare Form Decision Payload').first().json.decision }}",
+            "actor": "={{ $('Prepare Form Decision Payload').first().json.actor }}",
+            "incoming_row_count": "={{ Number($('Prepare Form Decision Payload').first().json.incoming_row_count || 0) }}",
+            "skipped_sku_count": "={{ Number($('Prepare Form Decision Payload').first().json.skipped_sku_count || 0) }}",
+            "updates_json": "={{ $('Prepare Form Decision Payload').first().json.updates_json }}"
+          },
+          "schema": [
+            {
+              "id": "batch_id",
+              "displayName": "batch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "supplier_code",
+              "displayName": "supplier_code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "decision",
+              "displayName": "decision",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "actor",
+              "displayName": "actor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            },
+            {
+              "id": "incoming_row_count",
+              "displayName": "incoming_row_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "number"
+            },
+            {
+              "id": "skipped_sku_count",
+              "displayName": "skipped_sku_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "number"
+            },
+            {
+              "id": "updates_json",
+              "displayName": "updates_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "fabc6b6b-8b87-421f-b522-503c87b6c46f",
+      "name": "Mark Form Batch Aborted",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        896,
+        1104
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE proj07_woo.import_snapshots SET status = 'aborted_hitl', decision = 'abort', decided_by = $2 WHERE batch_id = $1 RETURNING batch_id, status",
+        "options": {
+          "queryReplacement": "={{ [$('Prepare Form Decision Payload').first().json.batch_id, $('Prepare Form Decision Payload').first().json.actor] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
     }
+  ],
+  "connections": {
+    "When Called to Stage Margin Diff": {
+      "main": [
+        [
+          {
+            "node": "Load Prior SKU Cost History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Prior SKU Cost History": {
+      "main": [
+        [
+          {
+            "node": "Fetch Live WooCommerce Catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Live WooCommerce Catalog": {
+      "main": [
+        [
+          {
+            "node": "Compute Margin Diff and Risk Flags",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Margin Diff and Risk Flags": {
+      "main": [
+        [
+          {
+            "node": "Upload Staged Diff CSV to MinIO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Staged Diff CSV to MinIO": {
+      "main": [
+        [
+          {
+            "node": "Persist Staged Diffs and Snapshot in Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Staged Diffs and Snapshot in Postgres": {
+      "main": [
+        [
+          {
+            "node": "Dispatch HITL Approval Card to Sink",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch HITL Approval Card to Sink": {
+      "main": [
+        [
+          {
+            "node": "Return HITL Staging Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive HITL Approval Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate HITL Approval Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate HITL Approval Payload": {
+      "main": [
+        [
+          {
+            "node": "Is HITL Approval Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is HITL Approval Valid": {
+      "main": [
+        [
+          {
+            "node": "Fetch Staged Diffs from Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Approval Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Staged Diffs from Postgres": {
+      "main": [
+        [
+          {
+            "node": "Is Staged Batch Found",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Approval Execution Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Staged Batch Found": {
+      "main": [
+        [
+          {
+            "node": "Is Abort Decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Staged Batch Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Abort Decision": {
+      "main": [
+        [
+          {
+            "node": "Mark Staged Batch Aborted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Select Approved SKUs for Batch Push",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Staged Batch Aborted": {
+      "main": [
+        [
+          {
+            "node": "Notify HITL Abort to Sink",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify HITL Abort to Sink": {
+      "main": [
+        [
+          {
+            "node": "Respond HITL Aborted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select Approved SKUs for Batch Push": {
+      "main": [
+        [
+          {
+            "node": "Invoke WooCommerce Batch Pusher",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invoke WooCommerce Batch Pusher": {
+      "main": [
+        [
+          {
+            "node": "Respond HITL Approval Push Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Approval Execution Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WooCommerce Price Guard HITL Form": {
+      "main": [
+        [
+          {
+            "node": "Load Staged Batch for Form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Staged Batch for Form": {
+      "main": [
+        [
+          {
+            "node": "Prepare Form Decision Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Form Decision Payload": {
+      "main": [
+        [
+          {
+            "node": "Is Form Decision Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Form Decision Approved": {
+      "main": [
+        [
+          {
+            "node": "Invoke Woo Batch Pusher (Form)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Form Batch Aborted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true,
+    "errorWorkflow": "__SUB3_WORKFLOW_ID__"
+  },
+  "meta": {
+    "aiBuilderAssisted": true,
+    "builderVariant": "mcp"
+  },
+  "nodeGroups": [
+    {
+      "id": "7e4903b1-80eb-472f-a0c3-66ce62af2fbf",
+      "name": "Compute Margin Diffs",
+      "nodeIds": [
+        "f5eb8bf7-3832-48f0-be63-53ae0e49be04",
+        "5e4c82c3-6b96-4a99-884f-4c8da521969d",
+        "149f3c6c-73df-4ae2-b3e7-3a49fcb1fb59"
+      ],
+      "description": "Compares incoming landed costs against Woo catalog and cost history, flagging spikes and margin breaches."
+    },
+    {
+      "id": "3a4f0267-32c8-4636-b811-3698f0a79931",
+      "name": "Stage Diff CSV and HITL Card",
+      "nodeIds": [
+        "36cc1722-abd2-44c8-9dd6-0a6cbfbccdd0",
+        "61d68a28-4ff2-484d-b07c-b58b40bc2c64",
+        "367b4564-006c-4c55-8852-2c11fb5e0231",
+        "fbfb1d96-2d7b-4acb-82ac-3a5ac647e5da"
+      ],
+      "description": "Archives diff CSV to MinIO woo-snapshots, persists staged rows in Postgres, and dispatches HITL card."
+    },
+    {
+      "id": "8a268792-7005-43c2-8d0c-22cb145eda5a",
+      "name": "Abort Staged Batch",
+      "nodeIds": [
+        "2fb487f3-be0a-4b07-9c35-096f394dc90e",
+        "c0acc9ff-acac-4469-9bb7-5bc2a7197c1e",
+        "4fa398ce-a4c2-4869-bb60-f4280603db79"
+      ],
+      "description": "Marks staged batch aborted with zero WooCommerce writes and sends abort confirmation."
+    }
+  ],
+  "pinData": null,
+  "sourceWorkflowId": null,
+  "tags": [
+    {
+      "name": "woocommerce-price-sync"
+    },
+    {
+      "name": "subworkflow"
+    }
+  ],
+  "versionMetadata": {
+    "name": "Initial version",
+    "description": "Created with 29 nodes: When Called to Stage Margin Diff, Load Prior SKU Cost History, Fetch Live WooCommerce Catalog, Compute Margin Diff and Risk Flags, Upload Staged Diff CSV to MinIO and 24 more"
   }
-]
+}

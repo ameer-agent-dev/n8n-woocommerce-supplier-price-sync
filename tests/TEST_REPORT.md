@@ -1,4 +1,4 @@
-# Test Report — Project 07 (`n8n-07-woo-supplier-price-margin-guard`)
+# Test Report: n8n-woocommerce-supplier-price-sync (`n8n-07-woo-supplier-price-margin-guard`)
 
 **Executed At:** `2026-11-26T16:32:30.245030+00:00`  
 **Result:** `7/7` scenarios **PASSED**  
@@ -19,26 +19,3 @@
 | **S6** | WooCommerce HTTP 429 Backoff Auto-Recovery + HTTP 400 Input Validation | **PASS** | `approve_after_429=200, empty_ingest=400` | `approve=1670, push=1671` | Simulated 2 consecutive HTTP 429 rate-limit responses (`chaos_triggered_count` +2); Sub-WF 3 retried automatically and pushed 5/5 PDF SKUs cleanly (`snapshot_id=SNAP-BATCH-S4-PDF-20261126163207`); empty `/webhook/p07/ingest` rejected with HTTP 400 `validation_error`. |
 | **S7** | PostgreSQL proj07_woo Exact NUMERIC(12,2) Schema Audit | **PASS** | `psql=OK` | `schema-audit` | Verified 20 exact `NUMERIC` columns across all 4 tables in `proj07_woo` with **0** `REAL`/`DOUBLE PRECISION` float columns. |
 
-## Live n8n Execution Log (`n8n_app.execution_entity`)
-
-| Execution ID | Workflow ID | Workflow Name | Status | Mode | Started At |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `1672` | `bR9TL7YQSy3hU91t` | Orchestrate WooCommerce Supplier Price Guard | `success` | `webhook` | `2026-11-26T16:32:27.478+00:00` |
-| `1671` | `l3PNvQJpHlbKpkf7` | Push WooCommerce Batches and Handle Rollback | `success` | `integrated` | `2026-11-26T16:32:24.054+00:00` |
-| `1670` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `webhook` | `2026-11-26T16:32:23.925+00:00` |
-| `1669` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `integrated` | `2026-11-26T16:32:22.667+00:00` |
-| `1668` | `HKuDA3KDsYTEz2CT` | Ingest Supplier Feed and Enforce Sanity Gate | `success` | `integrated` | `2026-11-26T16:32:21.832+00:00` |
-| `1667` | `bR9TL7YQSy3hU91t` | Orchestrate WooCommerce Supplier Price Guard | `success` | `webhook` | `2026-11-26T16:32:21.678+00:00` |
-| `1666` | `l3PNvQJpHlbKpkf7` | Push WooCommerce Batches and Handle Rollback | `success` | `integrated` | `2026-11-26T16:32:20.484+00:00` |
-| `1665` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `webhook` | `2026-11-26T16:32:20.287+00:00` |
-| `1664` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `integrated` | `2026-11-26T16:32:20.004+00:00` |
-| `1663` | `HKuDA3KDsYTEz2CT` | Ingest Supplier Feed and Enforce Sanity Gate | `success` | `integrated` | `2026-11-26T16:32:19.678+00:00` |
-| `1662` | `bR9TL7YQSy3hU91t` | Orchestrate WooCommerce Supplier Price Guard | `success` | `webhook` | `2026-11-26T16:32:19.624+00:00` |
-| `1661` | `l3PNvQJpHlbKpkf7` | Push WooCommerce Batches and Handle Rollback | `success` | `webhook` | `2026-11-26T16:32:17.549+00:00` |
-| `1660` | `HKuDA3KDsYTEz2CT` | Ingest Supplier Feed and Enforce Sanity Gate | `success` | `integrated` | `2026-11-26T16:32:16.216+00:00` |
-| `1659` | `bR9TL7YQSy3hU91t` | Orchestrate WooCommerce Supplier Price Guard | `success` | `webhook` | `2026-11-26T16:32:16.107+00:00` |
-| `1658` | `l3PNvQJpHlbKpkf7` | Push WooCommerce Batches and Handle Rollback | `success` | `integrated` | `2026-11-26T16:32:13.924+00:00` |
-| `1657` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `webhook` | `2026-11-26T16:32:13.556+00:00` |
-| `1656` | `uH5B3Z6uZpHoO4gK` | Stage Margin Diffs and Handle HITL Approval | `success` | `integrated` | `2026-11-26T16:32:12.22+00:00` |
-| `1655` | `HKuDA3KDsYTEz2CT` | Ingest Supplier Feed and Enforce Sanity Gate | `success` | `integrated` | `2026-11-26T16:32:10.61+00:00` |
-| `1654` | `bR9TL7YQSy3hU91t` | Orchestrate WooCommerce Supplier Price Guard | `success` | `webhook` | `2026-11-26T16:32:10.209+00:00` |

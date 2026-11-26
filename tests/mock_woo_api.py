@@ -322,27 +322,48 @@ class MockWooHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"code": "invalid_batch", "message": "'update' must be an array"})
                     return
 
-                updated_records: list[dict[str, Any]] = []
+                validated_mutations: list[tuple[int, str | None, int | None]] = []
                 ignored_protected_fields: list[str] = []
 
                 for item in updates:
                     if not isinstance(item, dict) or "id" not in item:
                         continue
-                    pid = int(item["id"])
+                    try:
+                        pid = int(item["id"])
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"code": "invalid_id", "message": f"Invalid product id: {item.get('id')!r}"})
+                        return
                     if pid not in PRODUCTS:
                         continue
-                    prod = PRODUCTS[pid]
                     for forbidden in ("description", "images", "sale_price", "name", "sku", "status"):
                         if forbidden in item:
                             ignored_protected_fields.append(f"{pid}:{forbidden}")
+                    new_price: str | None = None
                     if "regular_price" in item and item["regular_price"] is not None:
                         try:
-                            prod["regular_price"] = _fmt_price(item["regular_price"])
-                        except ValueError as exc:
+                            new_price = _fmt_price(item["regular_price"])
+                        except (ValueError, TypeError) as exc:
                             self._send_json(400, {"code": "invalid_price", "message": str(exc)})
                             return
+                    new_stock: int | None = None
                     if "stock_quantity" in item and item["stock_quantity"] is not None:
-                        prod["stock_quantity"] = int(item["stock_quantity"])
+                        try:
+                            new_stock = int(item["stock_quantity"])
+                        except (ValueError, TypeError):
+                            self._send_json(
+                                400,
+                                {"code": "invalid_stock", "message": f"Invalid stock_quantity: {item['stock_quantity']!r}"},
+                            )
+                            return
+                    validated_mutations.append((pid, new_price, new_stock))
+
+                updated_records: list[dict[str, Any]] = []
+                for pid, new_price, new_stock in validated_mutations:
+                    prod = PRODUCTS[pid]
+                    if new_price is not None:
+                        prod["regular_price"] = new_price
+                    if new_stock is not None:
+                        prod["stock_quantity"] = new_stock
                     updated_records.append(copy.deepcopy(prod))
 
                 STATS["batch_write_count"] += 1
@@ -385,10 +406,27 @@ class MockWooHandler(BaseHTTPRequestHandler):
                     if not prod:
                         self._send_json(404, {"code": "woocommerce_rest_product_invalid_id", "message": "Invalid ID."})
                         return
+                    new_price: str | None = None
                     if "regular_price" in payload and payload["regular_price"] is not None:
-                        prod["regular_price"] = _fmt_price(payload["regular_price"])
+                        try:
+                            new_price = _fmt_price(payload["regular_price"])
+                        except (ValueError, TypeError) as exc:
+                            self._send_json(400, {"code": "invalid_price", "message": str(exc)})
+                            return
+                    new_stock: int | None = None
                     if "stock_quantity" in payload and payload["stock_quantity"] is not None:
-                        prod["stock_quantity"] = int(payload["stock_quantity"])
+                        try:
+                            new_stock = int(payload["stock_quantity"])
+                        except (ValueError, TypeError):
+                            self._send_json(
+                                400,
+                                {"code": "invalid_stock", "message": f"Invalid stock_quantity: {payload['stock_quantity']!r}"},
+                            )
+                            return
+                    if new_price is not None:
+                        prod["regular_price"] = new_price
+                    if new_stock is not None:
+                        prod["stock_quantity"] = new_stock
                     STATS["single_write_count"] += 1
                     STATS["updated_skus_total"] += 1
                     self._send_json(200, copy.deepcopy(prod))
