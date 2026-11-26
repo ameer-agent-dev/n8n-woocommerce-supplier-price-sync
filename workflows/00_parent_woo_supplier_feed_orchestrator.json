@@ -73,7 +73,9 @@
           ],
           "combinator": "and"
         }
-      }
+      },
+      "notes": "Halts the entire feed when row-drop or bad-price thresholds trip.",
+      "notesInFlow": true
     },
     {
       "id": "1b752af5-aef5-4c78-bce5-d7fb8c9c0fb8",
@@ -265,7 +267,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Uses ON CONFLICT deduplication so retried deliveries stay strictly idempotent.",
+      "notesInFlow": true
     },
     {
       "id": "01ba24d0-39fc-44c8-a5ae-ee836e1724ab",
@@ -287,7 +291,9 @@
           "timeout": 6000
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Dispatches structured alert JSON to the configured webhook notification channel.",
+      "notesInFlow": true
     },
     {
       "id": "776b1628-f2e4-4373-8111-537a11910987",
@@ -405,7 +411,9 @@
           ],
           "combinator": "and"
         }
-      }
+      },
+      "notes": "Rejects malformed payloads early with HTTP 400 before touching storage.",
+      "notesInFlow": true
     },
     {
       "id": "af5f56a7-326e-4fed-ac07-32199eb77f29",
@@ -457,7 +465,9 @@
           ],
           "combinator": "and"
         }
-      }
+      },
+      "notes": "Halts the entire feed when row-drop or bad-price thresholds trip.",
+      "notesInFlow": true
     },
     {
       "id": "cf96f28a-b088-4382-b00b-bbf591a7a2a4",
@@ -667,7 +677,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Uses ON CONFLICT deduplication so retried deliveries stay strictly idempotent.",
+      "notesInFlow": true
     },
     {
       "id": "082aed19-d3f6-441e-bab0-ef47b0e3e7f0",
@@ -689,7 +701,9 @@
           "timeout": 6000
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Dispatches structured alert JSON to the configured webhook notification channel.",
+      "notesInFlow": true
     },
     {
       "id": "68b78a9f-9e83-4c87-bb62-ec653305a58f",
@@ -740,6 +754,54 @@
         "options": {
           "responseCode": 500
         }
+      }
+    },
+    {
+      "id": "ea464065-0155-493d-8e95-db291f508d43",
+      "name": "Section 1: Feed Pickup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -208
+      ],
+      "parameters": {
+        "content": "### 1. Feed Pickup\nIngests supplier CSV or PDF price sheets from IMAP or webhook.",
+        "width": 608,
+        "height": 144,
+        "color": 5
+      }
+    },
+    {
+      "id": "2d6188fe-77ef-43f3-94ac-14c4db651516",
+      "name": "Section 2: Sanity Circuit-Breaker",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        640,
+        -208
+      ],
+      "parameters": {
+        "content": "### 2. Sanity Circuit-Breaker\nBlocks corrupt feeds before any diffing or catalog updates occur.",
+        "width": 608,
+        "height": 144,
+        "color": 3
+      }
+    },
+    {
+      "id": "e081dee7-c42f-4306-8ac7-30301fe2b2b4",
+      "name": "Section 3: Staging Handoff",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1280,
+        -208
+      ],
+      "parameters": {
+        "content": "### 3. Staging Handoff\nPasses clean normalized rows to margin diff and approval staging.",
+        "width": 608,
+        "height": 144,
+        "color": 4
       }
     }
   ],

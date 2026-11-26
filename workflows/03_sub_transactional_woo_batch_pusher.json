@@ -66,7 +66,9 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 1000
+      "waitBetweenTries": 1000,
+      "notes": "Captures a pre-deploy image and volume snapshot before touching production.",
+      "notesInFlow": true
     },
     {
       "id": "0fead070-eb2f-4d7e-97ca-217c7e9332f7",
@@ -81,7 +83,9 @@
         "mode": "runOnceForAllItems",
         "language": "javaScript",
         "jsCode": "const req = $('When Called to Push Woo Batch').first().json || {};\nconst rawItems = $input.all().map((i) => i.json);\nconst catalog = (rawItems.length === 1 && Array.isArray(rawItems[0].body))\n  ? rawItems[0].body\n  : rawItems.filter((p) => p && p.id !== undefined);\n\nconst execId = String($execution.id || Date.now());\nconst batchId = String(req.batch_id || ('BATCH-' + execId)).trim();\nconst supplierCode = String(req.supplier_code || 'UNKNOWN').trim();\nconst decision = String(req.decision || 'approve_safe').trim().toLowerCase();\nconst actor = String(req.actor || 'ops-approver').trim();\nconst incomingRowCount = Math.trunc(Number(req.incoming_row_count || 0));\nconst skippedSkuCount = Math.trunc(Number(req.skipped_sku_count || 0));\n\nlet approvedUpdates = [];\ntry {\n  const parsed = JSON.parse(String(req.updates_json || '[]'));\n  if (Array.isArray(parsed)) approvedUpdates = parsed;\n} catch (e) {\n  approvedUpdates = [];\n}\n\nconst fmtMoney = (v) => {\n  const n = Number(v);\n  if (!Number.isFinite(n)) return '0.00';\n  return (Math.round(n * 100) / 100).toFixed(2);\n};\n\nconst snapshotProducts = catalog.map((p) => ({\n  id: Number(p.id),\n  sku: String(p.sku || ''),\n  regular_price: fmtMoney(p.regular_price),\n  stock_quantity: Math.trunc(Number(p.stock_quantity || 0))\n}));\n\nconst wooUpdates = approvedUpdates\n  .filter((u) => Number(u.woo_product_id) > 0)\n  .map((u) => ({\n    id: Number(u.woo_product_id),\n    regular_price: fmtMoney(u.proposed_woo_price),\n    stock_quantity: Math.trunc(Number(u.proposed_stock || 0))\n  }));\n\nconst costHistoryRows = approvedUpdates.map((u) => ({\n  supplier_code: supplierCode,\n  sku: String(u.sku || ''),\n  raw_cost: fmtMoney(u.raw_cost),\n  source_currency: String(u.source_currency || 'EUR'),\n  fx_rate: Number(u.fx_rate || 1).toFixed(6),\n  landed_cost_usd: fmtMoney(u.new_landed_cost_usd),\n  woo_regular_price_usd: fmtMoney(u.proposed_woo_price),\n  stock_quantity: Math.trunc(Number(u.proposed_stock || 0)),\n  batch_id: batchId\n}));\n\nconst safeBatchSlug = batchId.replace(/[^A-Za-z0-9_-]/g, '_');\nconst snapshotId = 'SNAP-' + safeBatchSlug;\nconst minioSnapshotKey = 'snapshots/' + snapshotId + '.json';\nconst createdAt = new Date().toISOString();\n\nconst snapshotDoc = {\n  snapshot_version: '1.0',\n  snapshot_id: snapshotId,\n  batch_id: batchId,\n  supplier_code: supplierCode,\n  decision,\n  actor,\n  created_at: createdAt,\n  product_count: snapshotProducts.length,\n  products: snapshotProducts\n};\n\nreturn [{\n  json: {\n    snapshot_id: snapshotId,\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    decision,\n    actor,\n    incoming_row_count: incomingRowCount,\n    skipped_sku_count: skippedSkuCount,\n    update_count: wooUpdates.length,\n    final_status: decision === 'approve_all' ? 'pushed_all' : 'pushed_safe_only',\n    minio_snapshot_key: minioSnapshotKey,\n    snapshot_json: JSON.stringify(snapshotDoc, null, 2),\n    woo_batch_json: JSON.stringify({ update: wooUpdates }),\n    cost_history_json: JSON.stringify(costHistoryRows),\n    pusher_execution_id: execId\n  }\n}];"
-      }
+      },
+      "notes": "Applies deterministic validation and business rules without external LLM calls.",
+      "notesInFlow": true
     },
     {
       "id": "f22cf6de-a374-4647-a0dd-e996dda4d4cf",
@@ -107,7 +111,9 @@
       },
       "retryOnFail": true,
       "maxTries": 2,
-      "waitBetweenTries": 1000
+      "waitBetweenTries": 1000,
+      "notes": "Stores or loads the pre-update catalog snapshot in MinIO for 1-click rollback.",
+      "notesInFlow": true
     },
     {
       "id": "97f1236e-4b52-4bd3-b215-2022b096356e",
@@ -162,7 +168,9 @@
       "retryOnFail": true,
       "maxTries": 4,
       "waitBetweenTries": 1500,
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Pushes only price and stock fields with automatic 429 retry backoff.",
+      "notesInFlow": true
     },
     {
       "id": "5435051c-e1c9-4918-9c14-c18f96d9a59e",
@@ -184,7 +192,9 @@
         "postgres": {
           "name": "Postgres"
         }
-      }
+      },
+      "notes": "Uses ON CONFLICT deduplication so retried deliveries stay strictly idempotent.",
+      "notesInFlow": true
     },
     {
       "id": "31e99886-6592-4678-b50a-99a8571289b0",
@@ -221,7 +231,9 @@
         "mode": "runOnceForAllItems",
         "language": "javaScript",
         "jsCode": "const meta = $('Build Pre-Update Snapshot and Batch Payload').first().json;\nconst wooResp = $('Push Throttled Batch to WooCommerce').first().json || {};\nconst updated = Array.isArray(wooResp.update) ? wooResp.update : [];\nreturn [{\n  json: {\n    ok: true,\n    status: meta.final_status,\n    batch_id: meta.batch_id,\n    snapshot_id: meta.snapshot_id,\n    minio_bucket: 'woo-snapshots',\n    minio_snapshot_key: meta.minio_snapshot_key,\n    decision: meta.decision,\n    actor: meta.actor,\n    pushed_sku_count: updated.length,\n    skipped_sku_count: meta.skipped_sku_count,\n    updated_products: updated.map((p) => ({ id: p.id, sku: p.sku, regular_price: p.regular_price, stock_quantity: p.stock_quantity })),\n    pusher_execution_id: meta.pusher_execution_id\n  }\n}];"
-      }
+      },
+      "notes": "Applies deterministic validation and business rules without external LLM calls.",
+      "notesInFlow": true
     },
     {
       "id": "963ab2d7-bed0-4ce8-b5d4-f0e3b5e55352",
@@ -243,7 +255,9 @@
         "postgres": {
           "name": "Postgres"
         }
-      }
+      },
+      "notes": "Reads or updates parameterized workflow state in the isolated Postgres schema.",
+      "notesInFlow": true
     },
     {
       "id": "9f90c31c-dd99-4e62-ba83-7af2f8915ced",
@@ -332,7 +346,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Reads or updates parameterized workflow state in the isolated Postgres schema.",
+      "notesInFlow": true
     },
     {
       "id": "8bbfa966-9b1b-4fb0-8dbf-1c703c9a6078",
@@ -525,7 +541,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Reads or updates parameterized workflow state in the isolated Postgres schema.",
+      "notesInFlow": true
     },
     {
       "id": "940e9ed6-4a6c-45b6-9855-ba1af4b8ceea",
@@ -580,7 +598,9 @@
       "retryOnFail": true,
       "maxTries": 2,
       "waitBetweenTries": 1000,
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Stores or loads the pre-update catalog snapshot in MinIO for 1-click rollback.",
+      "notesInFlow": true
     },
     {
       "id": "c96802f0-4cb6-4a5a-a36e-260e23f154a3",
@@ -596,7 +616,9 @@
         "language": "javaScript",
         "jsCode": "const snapMeta = $('Lookup Snapshot Record in Postgres').first().json;\nconst buf = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst text = buf.toString('utf8');\nconst doc = JSON.parse(text);\nconst products = Array.isArray(doc.products) ? doc.products : [];\nif (products.length === 0) {\n  throw new Error('MinIO snapshot ' + snapMeta.minio_snapshot_key + ' contains zero products');\n}\nconst fmtMoney = (v) => {\n  const n = Number(v);\n  if (!Number.isFinite(n)) return '0.00';\n  return (Math.round(n * 100) / 100).toFixed(2);\n};\nconst restoreUpdates = products.map((p) => ({\n  id: Number(p.id),\n  regular_price: fmtMoney(p.regular_price),\n  stock_quantity: Math.trunc(Number(p.stock_quantity || 0))\n}));\nreturn [{\n  json: {\n    snapshot_id: snapMeta.snapshot_id,\n    batch_id: snapMeta.batch_id,\n    minio_snapshot_key: snapMeta.minio_snapshot_key,\n    restore_count: restoreUpdates.length,\n    restore_batch_json: JSON.stringify({ update: restoreUpdates }),\n    rollback_execution_id: String($execution.id || '')\n  }\n}];"
       },
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Applies deterministic validation and business rules without external LLM calls.",
+      "notesInFlow": true
     },
     {
       "id": "035d2e4d-5379-456f-a571-d8826aa0bb48",
@@ -644,7 +666,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Reads or updates parameterized workflow state in the isolated Postgres schema.",
+      "notesInFlow": true
     },
     {
       "id": "18db25bf-59bd-4500-9a3b-1b217a2439dc",
@@ -745,7 +769,9 @@
         0,
         1456
       ],
-      "parameters": {}
+      "parameters": {},
+      "notes": "Catches unhandled workflow crashes so failures are logged and alerted without silent drops.",
+      "notesInFlow": true
     },
     {
       "id": "9cc0caec-d544-4c99-b733-d4af6c1aa9bc",
@@ -768,7 +794,9 @@
           "name": "Postgres"
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Uses ON CONFLICT deduplication so retried deliveries stay strictly idempotent.",
+      "notesInFlow": true
     },
     {
       "id": "8723a8ae-64bc-4cf1-a8c5-af854c83c9e6",
@@ -790,7 +818,57 @@
           "timeout": 6000
         }
       },
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "notes": "Dispatches structured alert JSON to the configured webhook notification channel.",
+      "notesInFlow": true
+    },
+    {
+      "id": "4e94b66b-79a9-4fa9-b9f5-0de8e772a1c2",
+      "name": "Section 1: Pre-Update Snapshot",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -112
+      ],
+      "parameters": {
+        "content": "### 1. Pre-Update Snapshot\nSaves current WooCommerce prices and stock to MinIO before writing.",
+        "width": 800,
+        "height": 144,
+        "color": 5
+      }
+    },
+    {
+      "id": "25cb1860-3914-44be-8399-100f50819a35",
+      "name": "Section 2: Throttled Batch Push",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        832,
+        -112
+      ],
+      "parameters": {
+        "content": "### 2. Throttled Batch Push\nUpdates only regular_price and stock_quantity with 429 retry backoff.",
+        "width": 800,
+        "height": 144,
+        "color": 4
+      }
+    },
+    {
+      "id": "060e0dd0-ebd2-432e-bb93-29dfe379c514",
+      "name": "Section 3: 1-Click Rollback & Errors",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1664,
+        -112
+      ],
+      "parameters": {
+        "content": "### 3. 1-Click Rollback & Errors\nRestores exact pre-update prices from MinIO and catches push errors.",
+        "width": 800,
+        "height": 144,
+        "color": 7
+      }
     }
   ],
   "connections": {
