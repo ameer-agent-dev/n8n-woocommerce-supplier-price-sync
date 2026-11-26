@@ -1,0 +1,1013 @@
+Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
+Acquiring database migration lock...
+[
+  {
+    "updatedAt": "2026-11-26T16:26:33.749Z",
+    "createdAt": "2026-11-26T16:22:29.124Z",
+    "id": "bR9TL7YQSy3hU91t",
+    "name": "Orchestrate WooCommerce Supplier Price Guard",
+    "description": "Polls GreenMail IMAP suppliers@local.test and exposes /webhook/p07/ingest to run Sub-WF 1 sanity gate, enforce circuit-breaker aborts, and stage safe diffs via Sub-WF 2.",
+    "active": true,
+    "isArchived": false,
+    "nodes": [
+      {
+        "id": "ee630edd-74e1-42fd-84c0-0c6d89deceff",
+        "name": "Watch Supplier Price Feeds IMAP",
+        "type": "n8n-nodes-base.emailReadImap",
+        "typeVersion": 2.2,
+        "position": [
+          0,
+          96
+        ],
+        "parameters": {
+          "mailbox": "INBOX",
+          "postProcessAction": "read",
+          "format": "resolved",
+          "dataPropertyAttachmentsPrefixName": "attachment_"
+        },
+        "credentials": {
+          "imap": {
+            "id": "cred_shared_imap_woo",
+            "name": "GreenMail IMAP Suppliers"
+          }
+        }
+      },
+      {
+        "id": "c270917f-4d71-4bbb-a33e-e3836b4d622a",
+        "name": "Run Sanity Gate (IMAP Feed)",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          224,
+          96
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "HKuDA3KDsYTEz2CT"
+          },
+          "mode": "once",
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        }
+      },
+      {
+        "id": "345a8405-be18-40e7-b1a1-af0576ea9834",
+        "name": "Did IMAP Feed Pass Sanity Gate",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          448,
+          96
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Run Sanity Gate (IMAP Feed)').first().json.sanity_passed) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "1b752af5-aef5-4c78-bce5-d7fb8c9c0fb8",
+        "name": "Stage Margin Diff (IMAP Feed)",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          832,
+          0
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "uH5B3Z6uZpHoO4gK"
+          },
+          "mode": "once",
+          "options": {
+            "waitForSubWorkflow": true
+          },
+          "workflowInputs": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "batch_id": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.batch_id }}",
+              "supplier_code": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.supplier_code }}",
+              "supplier_name": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.supplier_name }}",
+              "source_filename": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.source_filename }}",
+              "feed_format": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.feed_format }}",
+              "source_currency": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.source_currency }}",
+              "fx_rate": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.fx_rate || 1) }}",
+              "fx_date": "={{ $('Run Sanity Gate (IMAP Feed)').first().json.fx_date || '' }}",
+              "prior_row_count": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.prior_row_count || 0) }}",
+              "incoming_row_count": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.incoming_row_count || 0) }}",
+              "target_markup_pct": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.target_markup_pct || 90) }}",
+              "min_margin_pct": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.min_margin_pct || 25) }}",
+              "max_cost_spike_pct": "={{ Number($('Run Sanity Gate (IMAP Feed)').first().json.max_cost_spike_pct || 15) }}",
+              "normalized_rows_json": "={{ JSON.stringify($('Run Sanity Gate (IMAP Feed)').first().json.normalized_rows || []) }}"
+            },
+            "schema": [
+              {
+                "id": "batch_id",
+                "displayName": "batch_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "supplier_code",
+                "displayName": "supplier_code",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "supplier_name",
+                "displayName": "supplier_name",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "source_filename",
+                "displayName": "source_filename",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "feed_format",
+                "displayName": "feed_format",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "source_currency",
+                "displayName": "source_currency",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "fx_rate",
+                "displayName": "fx_rate",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "fx_date",
+                "displayName": "fx_date",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "prior_row_count",
+                "displayName": "prior_row_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "incoming_row_count",
+                "displayName": "incoming_row_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "target_markup_pct",
+                "displayName": "target_markup_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "min_margin_pct",
+                "displayName": "min_margin_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "max_cost_spike_pct",
+                "displayName": "max_cost_spike_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "normalized_rows_json",
+                "displayName": "normalized_rows_json",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3bf03674-4703-4095-9c5a-9e8d9b7f550f",
+        "name": "Record IMAP Sanity Abort in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          720,
+          320
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "INSERT INTO proj07_woo.import_snapshots (snapshot_id, batch_id, supplier_code, source_filename, feed_format, status, fx_currency, fx_rate, fx_date, incoming_row_count, prior_row_count, error_details) VALUES ($1, $2, $3, $4, $5, 'aborted_sanity_gate', $6, $7::numeric(12,6), $8, $9::integer, $10::integer, $11) ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id, status",
+          "options": {
+            "queryReplacement": "={{ ['ABORT-' + $('Run Sanity Gate (IMAP Feed)').first().json.batch_id, $('Run Sanity Gate (IMAP Feed)').first().json.batch_id, $('Run Sanity Gate (IMAP Feed)').first().json.supplier_code || 'UNKNOWN', $('Run Sanity Gate (IMAP Feed)').first().json.source_filename || '', $('Run Sanity Gate (IMAP Feed)').first().json.feed_format || 'CSV', $('Run Sanity Gate (IMAP Feed)').first().json.source_currency || 'EUR', String($('Run Sanity Gate (IMAP Feed)').first().json.fx_rate || '1.000000'), $('Run Sanity Gate (IMAP Feed)').first().json.fx_date || '', Number($('Run Sanity Gate (IMAP Feed)').first().json.incoming_row_count || 0), Number($('Run Sanity Gate (IMAP Feed)').first().json.prior_row_count || 0), $('Run Sanity Gate (IMAP Feed)').first().json.abort_code + ': ' + $('Run Sanity Gate (IMAP Feed)').first().json.abort_reason] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "01ba24d0-39fc-44c8-a5ae-ee836e1724ab",
+        "name": "Alert IMAP Sanity Gate Abort",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          944,
+          320
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_sanity_gate_aborted', channel: 'imap', project: 'proj07_woo', batch_id: $('Run Sanity Gate (IMAP Feed)').first().json.batch_id, supplier_code: $('Run Sanity Gate (IMAP Feed)').first().json.supplier_code, abort_code: $('Run Sanity Gate (IMAP Feed)').first().json.abort_code, abort_reason: $('Run Sanity Gate (IMAP Feed)').first().json.abort_reason, incoming_row_count: $('Run Sanity Gate (IMAP Feed)').first().json.incoming_row_count, prior_row_count: $('Run Sanity Gate (IMAP Feed)').first().json.prior_row_count, row_drop_pct: $('Run Sanity Gate (IMAP Feed)').first().json.row_drop_pct, woo_writes: 0, timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "776b1628-f2e4-4373-8111-537a11910987",
+        "name": "Receive Supplier Feed Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2.2,
+        "position": [
+          0,
+          736
+        ],
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "p07/ingest",
+          "authentication": "none",
+          "responseMode": "responseNode"
+        },
+        "webhookId": "3d60db0e-0a6d-4579-9ac4-e73b52277dcf"
+      },
+      {
+        "id": "9e0b9475-2d3a-4454-a0b6-d5883066e16c",
+        "name": "Validate Supplier Feed Request",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          224,
+          736
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "sc",
+                "name": "supplier_code",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.supplier_code || '').trim().toUpperCase() }}",
+                "type": "string"
+              },
+              {
+                "id": "se",
+                "name": "sender_email",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.sender_email || '').trim().toLowerCase() }}",
+                "type": "string"
+              },
+              {
+                "id": "fn",
+                "name": "filename",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.filename || $('Receive Supplier Feed Webhook').item.json.body?.fileName || '').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "ff",
+                "name": "feed_format",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.feed_format || '').trim().toUpperCase() }}",
+                "type": "string"
+              },
+              {
+                "id": "csv",
+                "name": "csv_content",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.csv_content || '').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "b64",
+                "name": "content_base64",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.content_base64 || $('Receive Supplier Feed Webhook').item.json.body?.pdf_base64 || '').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "bid",
+                "name": "batch_id",
+                "value": "={{ String($('Receive Supplier Feed Webhook').item.json.body?.batch_id || '').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "ch",
+                "name": "source_channel",
+                "value": "webhook",
+                "type": "string"
+              },
+              {
+                "id": "ok",
+                "name": "valid",
+                "value": "={{ Boolean((String($('Receive Supplier Feed Webhook').item.json.body?.csv_content || '').trim().length > 0 || String($('Receive Supplier Feed Webhook').item.json.body?.content_base64 || $('Receive Supplier Feed Webhook').item.json.body?.pdf_base64 || '').trim().length > 0) && (String($('Receive Supplier Feed Webhook').item.json.body?.supplier_code || '').trim().length > 0 || String($('Receive Supplier Feed Webhook').item.json.body?.sender_email || '').trim().length > 0)) }}",
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "faf7bbf9-1d5a-4de6-9fe5-bed51ed169bc",
+        "name": "Is Supplier Feed Request Valid",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          448,
+          736
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Validate Supplier Feed Request').item.json.valid) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "af5f56a7-326e-4fed-ac07-32199eb77f29",
+        "name": "Run Feed Ingest and Sanity Gate",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          672,
+          640
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "HKuDA3KDsYTEz2CT"
+          },
+          "mode": "once",
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "314c50c4-ff62-4b34-a7e7-1cd8fd50503a",
+        "name": "Did Webhook Feed Pass Sanity Gate",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          896,
+          560
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Run Feed Ingest and Sanity Gate').first().json.sanity_passed) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "cf96f28a-b088-4382-b00b-bbf591a7a2a4",
+        "name": "Run Margin Diff and HITL Staging",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          1280,
+          464
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "uH5B3Z6uZpHoO4gK"
+          },
+          "mode": "once",
+          "options": {
+            "waitForSubWorkflow": true
+          },
+          "workflowInputs": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "batch_id": "={{ $('Run Feed Ingest and Sanity Gate').first().json.batch_id }}",
+              "supplier_code": "={{ $('Run Feed Ingest and Sanity Gate').first().json.supplier_code }}",
+              "supplier_name": "={{ $('Run Feed Ingest and Sanity Gate').first().json.supplier_name }}",
+              "source_filename": "={{ $('Run Feed Ingest and Sanity Gate').first().json.source_filename }}",
+              "feed_format": "={{ $('Run Feed Ingest and Sanity Gate').first().json.feed_format }}",
+              "source_currency": "={{ $('Run Feed Ingest and Sanity Gate').first().json.source_currency }}",
+              "fx_rate": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.fx_rate || 1) }}",
+              "fx_date": "={{ $('Run Feed Ingest and Sanity Gate').first().json.fx_date || '' }}",
+              "prior_row_count": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.prior_row_count || 0) }}",
+              "incoming_row_count": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.incoming_row_count || 0) }}",
+              "target_markup_pct": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.target_markup_pct || 90) }}",
+              "min_margin_pct": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.min_margin_pct || 25) }}",
+              "max_cost_spike_pct": "={{ Number($('Run Feed Ingest and Sanity Gate').first().json.max_cost_spike_pct || 15) }}",
+              "normalized_rows_json": "={{ JSON.stringify($('Run Feed Ingest and Sanity Gate').first().json.normalized_rows || []) }}"
+            },
+            "schema": [
+              {
+                "id": "batch_id",
+                "displayName": "batch_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "supplier_code",
+                "displayName": "supplier_code",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "supplier_name",
+                "displayName": "supplier_name",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "source_filename",
+                "displayName": "source_filename",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "feed_format",
+                "displayName": "feed_format",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "source_currency",
+                "displayName": "source_currency",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "fx_rate",
+                "displayName": "fx_rate",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "fx_date",
+                "displayName": "fx_date",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "prior_row_count",
+                "displayName": "prior_row_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "incoming_row_count",
+                "displayName": "incoming_row_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "target_markup_pct",
+                "displayName": "target_markup_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "min_margin_pct",
+                "displayName": "min_margin_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "max_cost_spike_pct",
+                "displayName": "max_cost_spike_pct",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "normalized_rows_json",
+                "displayName": "normalized_rows_json",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "36291f49-ca21-452b-bfe5-0dd2dee0d588",
+        "name": "Respond Feed Staged for HITL",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          1648,
+          416
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: true, status: 'staged_pending_hitl', batch_id: $('Run Margin Diff and HITL Staging').first().json.batch_id, supplier_code: $('Run Feed Ingest and Sanity Gate').first().json.supplier_code, source_filename: $('Run Feed Ingest and Sanity Gate').first().json.source_filename, feed_format: $('Run Feed Ingest and Sanity Gate').first().json.feed_format, parser_method: $('Run Feed Ingest and Sanity Gate').first().json.parser_method, source_currency: $('Run Feed Ingest and Sanity Gate').first().json.source_currency, fx_rate: $('Run Feed Ingest and Sanity Gate').first().json.fx_rate, fx_date: $('Run Feed Ingest and Sanity Gate').first().json.fx_date, incoming_row_count: $('Run Feed Ingest and Sanity Gate').first().json.incoming_row_count, safe_sku_count: $('Run Margin Diff and HITL Staging').first().json.safe_sku_count, flagged_sku_count: $('Run Margin Diff and HITL Staging').first().json.flagged_sku_count, minio_bucket: 'woo-snapshots', minio_diff_csv_key: $('Run Margin Diff and HITL Staging').first().json.minio_diff_csv_key, approve_webhook: $('Run Margin Diff and HITL Staging').first().json.approve_webhook, approve_form: $('Run Margin Diff and HITL Staging').first().json.approve_form, staged_rows: $('Run Margin Diff and HITL Staging').first().json.staged_rows, ingest_execution_id: $('Run Feed Ingest and Sanity Gate').first().json.ingest_execution_id, staging_execution_id: $('Run Margin Diff and HITL Staging').first().json.staging_execution_id, parent_execution_id: String($execution.id) }) }}",
+          "options": {
+            "responseCode": 200
+          }
+        }
+      },
+      {
+        "id": "f6c0d81a-19b8-4045-b468-25e6d47e228f",
+        "name": "Record Sanity Gate Abort in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          1168,
+          784
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "INSERT INTO proj07_woo.import_snapshots (snapshot_id, batch_id, supplier_code, source_filename, feed_format, status, fx_currency, fx_rate, fx_date, incoming_row_count, prior_row_count, error_details, metadata) VALUES ($1, $2, $3, $4, $5, 'aborted_sanity_gate', $6, $7::numeric(12,6), $8, $9::integer, $10::integer, $11, $12::jsonb) ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id, status",
+          "options": {
+            "queryReplacement": "={{ ['ABORT-' + $('Run Feed Ingest and Sanity Gate').first().json.batch_id, $('Run Feed Ingest and Sanity Gate').first().json.batch_id, $('Run Feed Ingest and Sanity Gate').first().json.supplier_code || 'UNKNOWN', $('Run Feed Ingest and Sanity Gate').first().json.source_filename || '', $('Run Feed Ingest and Sanity Gate').first().json.feed_format || 'CSV', $('Run Feed Ingest and Sanity Gate').first().json.source_currency || 'EUR', String($('Run Feed Ingest and Sanity Gate').first().json.fx_rate || '1.000000'), $('Run Feed Ingest and Sanity Gate').first().json.fx_date || '', Number($('Run Feed Ingest and Sanity Gate').first().json.incoming_row_count || 0), Number($('Run Feed Ingest and Sanity Gate').first().json.prior_row_count || 0), $('Run Feed Ingest and Sanity Gate').first().json.abort_code + ': ' + $('Run Feed Ingest and Sanity Gate').first().json.abort_reason, JSON.stringify({ row_drop_pct: $('Run Feed Ingest and Sanity Gate').first().json.row_drop_pct, null_price_pct: $('Run Feed Ingest and Sanity Gate').first().json.null_price_pct, ingest_execution_id: $('Run Feed Ingest and Sanity Gate').first().json.ingest_execution_id, parent_execution_id: String($execution.id) })] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "082aed19-d3f6-441e-bab0-ef47b0e3e7f0",
+        "name": "Alert Sanity Gate Abort to Sink",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          1392,
+          784
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_sanity_gate_aborted', channel: 'webhook', project: 'proj07_woo', batch_id: $('Run Feed Ingest and Sanity Gate').first().json.batch_id, supplier_code: $('Run Feed Ingest and Sanity Gate').first().json.supplier_code, source_filename: $('Run Feed Ingest and Sanity Gate').first().json.source_filename, abort_code: $('Run Feed Ingest and Sanity Gate').first().json.abort_code, abort_reason: $('Run Feed Ingest and Sanity Gate').first().json.abort_reason, incoming_row_count: $('Run Feed Ingest and Sanity Gate').first().json.incoming_row_count, prior_row_count: $('Run Feed Ingest and Sanity Gate').first().json.prior_row_count, row_drop_pct: $('Run Feed Ingest and Sanity Gate').first().json.row_drop_pct, woo_writes: 0, ingest_execution_id: $('Run Feed Ingest and Sanity Gate').first().json.ingest_execution_id, parent_execution_id: String($execution.id), timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "68b78a9f-9e83-4c87-bb62-ec653305a58f",
+        "name": "Respond Sanity Gate Aborted (422)",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          1616,
+          784
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, status: 'aborted_sanity_gate', abort_code: $('Run Feed Ingest and Sanity Gate').first().json.abort_code, abort_reason: $('Run Feed Ingest and Sanity Gate').first().json.abort_reason, batch_id: $('Run Feed Ingest and Sanity Gate').first().json.batch_id, supplier_code: $('Run Feed Ingest and Sanity Gate').first().json.supplier_code, source_filename: $('Run Feed Ingest and Sanity Gate').first().json.source_filename, incoming_row_count: $('Run Feed Ingest and Sanity Gate').first().json.incoming_row_count, prior_row_count: $('Run Feed Ingest and Sanity Gate').first().json.prior_row_count, row_drop_pct: $('Run Feed Ingest and Sanity Gate').first().json.row_drop_pct, null_price_pct: $('Run Feed Ingest and Sanity Gate').first().json.null_price_pct, woo_writes: 0, ingest_execution_id: $('Run Feed Ingest and Sanity Gate').first().json.ingest_execution_id, parent_execution_id: String($execution.id) }) }}",
+          "options": {
+            "responseCode": 422
+          }
+        }
+      },
+      {
+        "id": "9f18aa92-cf6c-4271-a06e-e6d41d24909d",
+        "name": "Respond Feed Validation Error",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          672,
+          832
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, error: 'validation_error', message: 'Provide supplier_code (or sender_email) and either csv_content or content_base64/pdf_base64', request_schema: { supplier_code: 'string', sender_email: 'string', filename: 'string', csv_content: 'CSV string (or content_base64 for PDF)' } }) }}",
+          "options": {
+            "responseCode": 400
+          }
+        }
+      },
+      {
+        "id": "160d0ad7-c3e9-416e-a36c-24e30922058e",
+        "name": "Respond Ingest Execution Error",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          1648,
+          752
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, error: 'feed_orchestration_error', message: String($json.error || $json.message || 'Supplier feed orchestration failed'), parent_execution_id: String($execution.id) }) }}",
+          "options": {
+            "responseCode": 500
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Watch Supplier Price Feeds IMAP": {
+        "main": [
+          [
+            {
+              "node": "Run Sanity Gate (IMAP Feed)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Run Sanity Gate (IMAP Feed)": {
+        "main": [
+          [
+            {
+              "node": "Did IMAP Feed Pass Sanity Gate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Did IMAP Feed Pass Sanity Gate": {
+        "main": [
+          [
+            {
+              "node": "Stage Margin Diff (IMAP Feed)",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Record IMAP Sanity Abort in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record IMAP Sanity Abort in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Alert IMAP Sanity Gate Abort",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Receive Supplier Feed Webhook": {
+        "main": [
+          [
+            {
+              "node": "Validate Supplier Feed Request",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate Supplier Feed Request": {
+        "main": [
+          [
+            {
+              "node": "Is Supplier Feed Request Valid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Is Supplier Feed Request Valid": {
+        "main": [
+          [
+            {
+              "node": "Run Feed Ingest and Sanity Gate",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Feed Validation Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Run Feed Ingest and Sanity Gate": {
+        "main": [
+          [
+            {
+              "node": "Did Webhook Feed Pass Sanity Gate",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Ingest Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Did Webhook Feed Pass Sanity Gate": {
+        "main": [
+          [
+            {
+              "node": "Run Margin Diff and HITL Staging",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Record Sanity Gate Abort in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Run Margin Diff and HITL Staging": {
+        "main": [
+          [
+            {
+              "node": "Respond Feed Staged for HITL",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Ingest Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Sanity Gate Abort in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Alert Sanity Gate Abort to Sink",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Alert Sanity Gate Abort to Sink": {
+        "main": [
+          [
+            {
+              "node": "Respond Sanity Gate Aborted (422)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "availableInMCP": true,
+      "errorWorkflow": "l3PNvQJpHlbKpkf7"
+    },
+    "staticData": null,
+    "meta": {
+      "aiBuilderAssisted": true,
+      "builderVariant": "mcp"
+    },
+    "nodeGroups": [
+      {
+        "id": "bac2aad6-8185-45d8-b872-406a3f909f59",
+        "name": "IMAP Sanity Abort Path",
+        "nodeIds": [
+          "3bf03674-4703-4095-9c5a-9e8d9b7f550f",
+          "01ba24d0-39fc-44c8-a5ae-ee836e1724ab"
+        ],
+        "description": "Logs corrupted IMAP supplier feeds to Postgres and alerts operations with zero catalog writes."
+      },
+      {
+        "id": "d4cc0f3c-bdb6-4693-9f52-5087f54025d0",
+        "name": "Webhook Sanity Abort Path",
+        "nodeIds": [
+          "f6c0d81a-19b8-4045-b468-25e6d47e228f",
+          "082aed19-d3f6-441e-bab0-ef47b0e3e7f0",
+          "68b78a9f-9e83-4c87-bb62-ec653305a58f"
+        ],
+        "description": "Enforces row-drop and null-price circuit-breaker with HTTP 422 response and zero Woo writes."
+      }
+    ],
+    "pinData": null,
+    "versionId": "12c56396-26c1-4c22-8a93-76693e4d38a2",
+    "activeVersionId": "12c56396-26c1-4c22-8a93-76693e4d38a2",
+    "versionCounter": 2,
+    "triggerCount": 2,
+    "sourceWorkflowId": null,
+    "tags": [
+      {
+        "updatedAt": "2026-11-26T06:45:38.169Z",
+        "createdAt": "2026-11-26T06:45:38.169Z",
+        "id": "abAJemiiMhRhEBAb",
+        "name": "orchestrator"
+      },
+      {
+        "updatedAt": "2026-11-26T08:04:46.536Z",
+        "createdAt": "2026-11-26T08:04:46.536Z",
+        "id": "syOhMIpXDzF6XjV7",
+        "name": "parent"
+      },
+      {
+        "updatedAt": "2026-11-26T16:04:04.813Z",
+        "createdAt": "2026-11-26T16:04:04.813Z",
+        "id": "E67HyUYoDxr9XW3D",
+        "name": "proj07"
+      },
+      {
+        "updatedAt": "2026-11-26T16:04:04.830Z",
+        "createdAt": "2026-11-26T16:04:04.830Z",
+        "id": "bOn4ETAVAOduaNwT",
+        "name": "woocommerce"
+      }
+    ],
+    "shared": [
+      {
+        "updatedAt": "2026-11-26T16:22:29.124Z",
+        "createdAt": "2026-11-26T16:22:29.124Z",
+        "role": "workflow:owner",
+        "workflowId": "bR9TL7YQSy3hU91t",
+        "projectId": "xijPJHRZH6z7wTq3",
+        "project": {
+          "updatedAt": "2026-11-26T02:47:41.107Z",
+          "createdAt": "2026-11-26T02:19:55.645Z",
+          "id": "xijPJHRZH6z7wTq3",
+          "name": "ameer hamza <ameerhamza.ec+10@gmail.com>",
+          "type": "personal",
+          "icon": null,
+          "description": null,
+          "customTelemetryTags": [],
+          "creatorId": "8820c1ff-f529-4ec8-8c96-81b320d0ac54"
+        }
+      }
+    ],
+    "versionMetadata": {
+      "name": "Initial version",
+      "description": "Created with 18 nodes: Watch Supplier Price Feeds IMAP, Run Sanity Gate (IMAP Feed), Did IMAP Feed Pass Sanity Gate, Stage Margin Diff (IMAP Feed), Record IMAP Sanity Abort in Postgres and 13 more"
+    }
+  }
+]

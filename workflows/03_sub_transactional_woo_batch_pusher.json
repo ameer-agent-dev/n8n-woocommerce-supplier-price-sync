@@ -1,0 +1,1236 @@
+Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
+Acquiring database migration lock...
+[
+  {
+    "updatedAt": "2026-11-26T16:04:04.866Z",
+    "createdAt": "2026-11-26T15:57:55.271Z",
+    "id": "l3PNvQJpHlbKpkf7",
+    "name": "Push WooCommerce Batches and Handle Rollback",
+    "description": "Snapshots live WooCommerce prices/stock to MinIO woo-snapshots, pushes only regular_price and stock_quantity with 429/5xx retries, exposes /webhook/p07/rollback, and owns the Error Trigger.",
+    "active": true,
+    "isArchived": false,
+    "nodes": [
+      {
+        "id": "1e9c7918-e4ba-42fc-8a3c-73a45387354e",
+        "name": "When Called to Push Woo Batch",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1.3,
+        "position": [
+          0,
+          192
+        ],
+        "parameters": {
+          "inputSource": "workflowInputs",
+          "workflowInputs": {
+            "values": [
+              {
+                "name": "batch_id",
+                "type": "string"
+              },
+              {
+                "name": "supplier_code",
+                "type": "string"
+              },
+              {
+                "name": "decision",
+                "type": "string"
+              },
+              {
+                "name": "actor",
+                "type": "string"
+              },
+              {
+                "name": "incoming_row_count",
+                "type": "number"
+              },
+              {
+                "name": "skipped_sku_count",
+                "type": "number"
+              },
+              {
+                "name": "updates_json",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7f1aba2d-8682-4c24-bb12-60c6a416dadf",
+        "name": "Fetch Live Woo Catalog for Snapshot",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          272,
+          320
+        ],
+        "parameters": {
+          "method": "GET",
+          "url": "={{ ($env.WOO_API_BASE_URL || 'http://proj07-mock-woo:8107') + '/wp-json/wc/v3/products?per_page=100' }}",
+          "options": {
+            "timeout": 15000
+          }
+        },
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1000
+      },
+      {
+        "id": "0fead070-eb2f-4d7e-97ca-217c7e9332f7",
+        "name": "Build Pre-Update Snapshot and Batch Payload",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          496,
+          320
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "const req = $('When Called to Push Woo Batch').first().json || {};\nconst rawItems = $input.all().map((i) => i.json);\nconst catalog = (rawItems.length === 1 && Array.isArray(rawItems[0].body))\n  ? rawItems[0].body\n  : rawItems.filter((p) => p && p.id !== undefined);\n\nconst execId = String($execution.id || Date.now());\nconst batchId = String(req.batch_id || ('BATCH-' + execId)).trim();\nconst supplierCode = String(req.supplier_code || 'UNKNOWN').trim();\nconst decision = String(req.decision || 'approve_safe').trim().toLowerCase();\nconst actor = String(req.actor || 'ops-approver').trim();\nconst incomingRowCount = Math.trunc(Number(req.incoming_row_count || 0));\nconst skippedSkuCount = Math.trunc(Number(req.skipped_sku_count || 0));\n\nlet approvedUpdates = [];\ntry {\n  const parsed = JSON.parse(String(req.updates_json || '[]'));\n  if (Array.isArray(parsed)) approvedUpdates = parsed;\n} catch (e) {\n  approvedUpdates = [];\n}\n\nconst fmtMoney = (v) => {\n  const n = Number(v);\n  if (!Number.isFinite(n)) return '0.00';\n  return (Math.round(n * 100) / 100).toFixed(2);\n};\n\nconst snapshotProducts = catalog.map((p) => ({\n  id: Number(p.id),\n  sku: String(p.sku || ''),\n  regular_price: fmtMoney(p.regular_price),\n  stock_quantity: Math.trunc(Number(p.stock_quantity || 0))\n}));\n\nconst wooUpdates = approvedUpdates\n  .filter((u) => Number(u.woo_product_id) > 0)\n  .map((u) => ({\n    id: Number(u.woo_product_id),\n    regular_price: fmtMoney(u.proposed_woo_price),\n    stock_quantity: Math.trunc(Number(u.proposed_stock || 0))\n  }));\n\nconst costHistoryRows = approvedUpdates.map((u) => ({\n  supplier_code: supplierCode,\n  sku: String(u.sku || ''),\n  raw_cost: fmtMoney(u.raw_cost),\n  source_currency: String(u.source_currency || 'EUR'),\n  fx_rate: Number(u.fx_rate || 1).toFixed(6),\n  landed_cost_usd: fmtMoney(u.new_landed_cost_usd),\n  woo_regular_price_usd: fmtMoney(u.proposed_woo_price),\n  stock_quantity: Math.trunc(Number(u.proposed_stock || 0)),\n  batch_id: batchId\n}));\n\nconst safeBatchSlug = batchId.replace(/[^A-Za-z0-9_-]/g, '_');\nconst snapshotId = 'SNAP-' + safeBatchSlug;\nconst minioSnapshotKey = 'snapshots/' + snapshotId + '.json';\nconst createdAt = new Date().toISOString();\n\nconst snapshotDoc = {\n  snapshot_version: '1.0',\n  snapshot_id: snapshotId,\n  batch_id: batchId,\n  supplier_code: supplierCode,\n  decision,\n  actor,\n  created_at: createdAt,\n  product_count: snapshotProducts.length,\n  products: snapshotProducts\n};\n\nreturn [{\n  json: {\n    snapshot_id: snapshotId,\n    batch_id: batchId,\n    supplier_code: supplierCode,\n    decision,\n    actor,\n    incoming_row_count: incomingRowCount,\n    skipped_sku_count: skippedSkuCount,\n    update_count: wooUpdates.length,\n    final_status: decision === 'approve_all' ? 'pushed_all' : 'pushed_safe_only',\n    minio_snapshot_key: minioSnapshotKey,\n    snapshot_json: JSON.stringify(snapshotDoc, null, 2),\n    woo_batch_json: JSON.stringify({ update: wooUpdates }),\n    cost_history_json: JSON.stringify(costHistoryRows),\n    pusher_execution_id: execId\n  }\n}];"
+        }
+      },
+      {
+        "id": "f22cf6de-a374-4647-a0dd-e996dda4d4cf",
+        "name": "Upload Pre-Update Snapshot to MinIO",
+        "type": "n8n-nodes-base.s3",
+        "typeVersion": 1,
+        "position": [
+          720,
+          320
+        ],
+        "parameters": {
+          "resource": "file",
+          "operation": "upload",
+          "bucketName": "woo-snapshots",
+          "binaryData": false,
+          "fileName": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key }}",
+          "fileContent": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_json }}"
+        },
+        "credentials": {
+          "s3": {
+            "id": "cred_shared_minio_s3_01",
+            "name": "Shared MinIO S3"
+          }
+        },
+        "retryOnFail": true,
+        "maxTries": 2,
+        "waitBetweenTries": 1000
+      },
+      {
+        "id": "97f1236e-4b52-4bd3-b215-2022b096356e",
+        "name": "Has Approved Updates to Push",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          752,
+          192
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Number($('Build Pre-Update Snapshot and Batch Payload').first().json.update_count) }}",
+                "operator": {
+                  "type": "number",
+                  "operation": "gt"
+                },
+                "rightValue": 0
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "6a4ab70c-e10e-4e55-8353-647c5606f708",
+        "name": "Push Throttled Batch to WooCommerce",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          976,
+          96
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.WOO_API_BASE_URL || 'http://proj07-mock-woo:8107') + '/wp-json/wc/v3/products/batch' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.woo_batch_json }}",
+          "options": {
+            "timeout": 20000
+          }
+        },
+        "retryOnFail": true,
+        "maxTries": 4,
+        "waitBetweenTries": 1500,
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "5435051c-e1c9-4918-9c14-c18f96d9a59e",
+        "name": "Record Push Snapshot and Cost History",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          1248,
+          128
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "WITH upd_snap AS (UPDATE proj07_woo.import_snapshots SET snapshot_id = $1, minio_snapshot_key = $2, status = $3, pushed_sku_count = $4::integer, skipped_sku_count = $5::integer, decision = $6, decided_by = $7, pushed_at = NOW(), metadata = metadata || jsonb_build_object('pusher_execution_id', $11) WHERE batch_id = $8 RETURNING snapshot_id, batch_id, status, minio_snapshot_key, pushed_sku_count, skipped_sku_count), upd_diffs AS (UPDATE proj07_woo.staged_price_diffs SET approval_status = CASE WHEN $6 = 'approve_all' THEN 'approved_pushed' WHEN risk_status = 'SAFE' THEN 'approved_pushed' ELSE 'skipped_unsafe' END, updated_at = NOW() WHERE batch_id = $8 RETURNING sku), upd_sup AS (UPDATE proj07_woo.supplier_mappings SET prior_row_count = CASE WHEN $9::integer > 0 THEN $9::integer ELSE prior_row_count END, updated_at = NOW() WHERE supplier_code = $10 RETURNING supplier_code), ins_hist AS (INSERT INTO proj07_woo.sku_cost_history (supplier_code, sku, raw_cost, source_currency, fx_rate, landed_cost_usd, woo_regular_price_usd, stock_quantity, batch_id) SELECT x.supplier_code, x.sku, x.raw_cost::numeric(12,2), x.source_currency, x.fx_rate::numeric(12,6), x.landed_cost_usd::numeric(12,2), x.woo_regular_price_usd::numeric(12,2), x.stock_quantity::integer, x.batch_id FROM jsonb_to_recordset($12::jsonb) AS x(supplier_code text, sku text, raw_cost text, source_currency text, fx_rate text, landed_cost_usd text, woo_regular_price_usd text, stock_quantity integer, batch_id text) ON CONFLICT (supplier_code, sku, batch_id) DO NOTHING RETURNING sku) SELECT COALESCE((SELECT snapshot_id FROM upd_snap LIMIT 1), $1) AS snapshot_id, $8::text AS batch_id, $3::text AS status, $2::text AS minio_snapshot_key, $4::integer AS pushed_sku_count, $5::integer AS skipped_sku_count, (SELECT COUNT(*)::integer FROM ins_hist) AS history_inserted",
+          "options": {
+            "queryReplacement": "={{ [$('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id, $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key, $('Build Pre-Update Snapshot and Batch Payload').first().json.final_status, $('Build Pre-Update Snapshot and Batch Payload').first().json.update_count, $('Build Pre-Update Snapshot and Batch Payload').first().json.skipped_sku_count, $('Build Pre-Update Snapshot and Batch Payload').first().json.decision, $('Build Pre-Update Snapshot and Batch Payload').first().json.actor, $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id, $('Build Pre-Update Snapshot and Batch Payload').first().json.incoming_row_count, $('Build Pre-Update Snapshot and Batch Payload').first().json.supplier_code, $('Build Pre-Update Snapshot and Batch Payload').first().json.pusher_execution_id, $('Build Pre-Update Snapshot and Batch Payload').first().json.cost_history_json] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        }
+      },
+      {
+        "id": "31e99886-6592-4678-b50a-99a8571289b0",
+        "name": "Notify Woo Batch Push Complete",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          1472,
+          128
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_batch_push_completed', project: 'proj07_woo', batch_id: $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id, snapshot_id: $('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id, minio_snapshot_key: $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key, decision: $('Build Pre-Update Snapshot and Batch Payload').first().json.decision, actor: $('Build Pre-Update Snapshot and Batch Payload').first().json.actor, pushed_sku_count: $('Build Pre-Update Snapshot and Batch Payload').first().json.update_count, skipped_sku_count: $('Build Pre-Update Snapshot and Batch Payload').first().json.skipped_sku_count, rollback_webhook: 'http://localhost:5678/webhook/p07/rollback', pusher_execution_id: String($execution.id), timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "d4736d61-213c-4928-beb0-b7d3a4ac4619",
+        "name": "Return Push Success Summary",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1696,
+          128
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "const meta = $('Build Pre-Update Snapshot and Batch Payload').first().json;\nconst wooResp = $('Push Throttled Batch to WooCommerce').first().json || {};\nconst updated = Array.isArray(wooResp.update) ? wooResp.update : [];\nreturn [{\n  json: {\n    ok: true,\n    status: meta.final_status,\n    batch_id: meta.batch_id,\n    snapshot_id: meta.snapshot_id,\n    minio_bucket: 'woo-snapshots',\n    minio_snapshot_key: meta.minio_snapshot_key,\n    decision: meta.decision,\n    actor: meta.actor,\n    pushed_sku_count: updated.length,\n    skipped_sku_count: meta.skipped_sku_count,\n    updated_products: updated.map((p) => ({ id: p.id, sku: p.sku, regular_price: p.regular_price, stock_quantity: p.stock_quantity })),\n    pusher_execution_id: meta.pusher_execution_id\n  }\n}];"
+        }
+      },
+      {
+        "id": "963ab2d7-bed0-4ce8-b5d4-f0e3b5e55352",
+        "name": "Record Zero-Write Safe Approval",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          976,
+          384
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "WITH upd_snap AS (UPDATE proj07_woo.import_snapshots SET snapshot_id = $1, minio_snapshot_key = $2, status = 'pushed_safe_only', pushed_sku_count = 0, skipped_sku_count = $3::integer, decision = $4, decided_by = $5, pushed_at = NOW() WHERE batch_id = $6 RETURNING snapshot_id), upd_diffs AS (UPDATE proj07_woo.staged_price_diffs SET approval_status = 'skipped_unsafe', updated_at = NOW() WHERE batch_id = $6 RETURNING sku) SELECT $1::text AS snapshot_id, $6::text AS batch_id, 0::integer AS pushed_sku_count",
+          "options": {
+            "queryReplacement": "={{ [$('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id, $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key, $('Build Pre-Update Snapshot and Batch Payload').first().json.skipped_sku_count, $('Build Pre-Update Snapshot and Batch Payload').first().json.decision, $('Build Pre-Update Snapshot and Batch Payload').first().json.actor, $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        }
+      },
+      {
+        "id": "9f90c31c-dd99-4e62-ba83-7af2f8915ced",
+        "name": "Return Zero-Write Summary",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1360,
+          384
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "st",
+                "name": "status",
+                "value": "pushed_safe_only",
+                "type": "string"
+              },
+              {
+                "id": "bid",
+                "name": "batch_id",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id }}",
+                "type": "string"
+              },
+              {
+                "id": "sid",
+                "name": "snapshot_id",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id }}",
+                "type": "string"
+              },
+              {
+                "id": "key",
+                "name": "minio_snapshot_key",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key }}",
+                "type": "string"
+              },
+              {
+                "id": "pc",
+                "name": "pushed_sku_count",
+                "value": "={{ 0 }}",
+                "type": "number"
+              },
+              {
+                "id": "sc",
+                "name": "skipped_sku_count",
+                "value": "={{ Number($('Build Pre-Update Snapshot and Batch Payload').first().json.skipped_sku_count || 0) }}",
+                "type": "number"
+              },
+              {
+                "id": "ex",
+                "name": "pusher_execution_id",
+                "value": "={{ String($execution.id) }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9ffe1d84-5269-4dac-ad0f-d2a9b1d21414",
+        "name": "Record Woo Push Failure in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          1248,
+          320
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "UPDATE proj07_woo.import_snapshots SET snapshot_id = $1, minio_snapshot_key = $2, status = 'push_failed_error', error_details = $3 WHERE batch_id = $4 RETURNING snapshot_id, batch_id, status, error_details",
+          "options": {
+            "queryReplacement": "={{ [$('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id, $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key, String($json.error || $json.message || 'WooCommerce batch push failed after exponential retries'), $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "8bbfa966-9b1b-4fb0-8dbf-1c703c9a6078",
+        "name": "Alert Woo Push Failure to Sink",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          1472,
+          320
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_batch_push_failed', project: 'proj07_woo', batch_id: $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id, snapshot_id: $('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id, minio_snapshot_key: $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key, error: String($('Record Woo Push Failure in Postgres').first().json.error_details || 'WooCommerce 429/5xx exhausted retries'), pusher_execution_id: String($execution.id), timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "b11fe6f2-e45d-4132-887c-d4230cc7b1e5",
+        "name": "Return Push Failure Summary",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1696,
+          320
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ false }}",
+                "type": "boolean"
+              },
+              {
+                "id": "st",
+                "name": "status",
+                "value": "push_failed_error",
+                "type": "string"
+              },
+              {
+                "id": "bid",
+                "name": "batch_id",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.batch_id }}",
+                "type": "string"
+              },
+              {
+                "id": "sid",
+                "name": "snapshot_id",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.snapshot_id }}",
+                "type": "string"
+              },
+              {
+                "id": "key",
+                "name": "minio_snapshot_key",
+                "value": "={{ $('Build Pre-Update Snapshot and Batch Payload').first().json.minio_snapshot_key }}",
+                "type": "string"
+              },
+              {
+                "id": "err",
+                "name": "error",
+                "value": "={{ String($('Record Woo Push Failure in Postgres').first().json.error_details || 'WooCommerce batch push failed after retries') }}",
+                "type": "string"
+              },
+              {
+                "id": "ex",
+                "name": "pusher_execution_id",
+                "value": "={{ String($execution.id) }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "a39866b2-dca7-4f3a-9976-4765554c44a3",
+        "name": "Receive 1-Click Rollback Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2.2,
+        "position": [
+          0,
+          1136
+        ],
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "p07/rollback",
+          "authentication": "none",
+          "responseMode": "responseNode"
+        },
+        "webhookId": "3c6bd0b9-ee51-4f8d-ad9e-26968bf4fc57"
+      },
+      {
+        "id": "9aff32cf-45c2-43fe-b6ee-77df4d6916aa",
+        "name": "Validate Rollback Request",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          224,
+          1136
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "sid",
+                "name": "snapshot_id",
+                "value": "={{ String($('Receive 1-Click Rollback Webhook').item.json.body?.snapshot_id || $('Receive 1-Click Rollback Webhook').item.json.body?.batch_id || '').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "rsn",
+                "name": "reason",
+                "value": "={{ String($('Receive 1-Click Rollback Webhook').item.json.body?.reason || 'Operator 1-click rollback').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "act",
+                "name": "actor",
+                "value": "={{ String($('Receive 1-Click Rollback Webhook').item.json.body?.actor || 'ops-rollback').trim() }}",
+                "type": "string"
+              },
+              {
+                "id": "ok",
+                "name": "valid",
+                "value": "={{ Boolean(String($('Receive 1-Click Rollback Webhook').item.json.body?.snapshot_id || $('Receive 1-Click Rollback Webhook').item.json.body?.batch_id || '').trim().length > 0) }}",
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ab1f353e-dd7c-4f86-bdc7-8d227423b677",
+        "name": "Is Rollback Request Valid",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          448,
+          1136
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Validate Rollback Request').item.json.valid) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "74e5cf32-3b26-4ec3-a867-75f553f1b768",
+        "name": "Lookup Snapshot Record in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          672,
+          1040
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "SELECT r.req AS requested_id, s.snapshot_id, s.batch_id, s.supplier_code, s.minio_bucket, s.minio_snapshot_key, s.status, (s.snapshot_id IS NOT NULL AND COALESCE(s.minio_snapshot_key, '') <> '') AS found FROM (SELECT $1::text AS req) r LEFT JOIN LATERAL (SELECT snapshot_id, batch_id, supplier_code, minio_bucket, minio_snapshot_key, status FROM proj07_woo.import_snapshots WHERE snapshot_id = r.req OR batch_id = r.req ORDER BY id DESC LIMIT 1) s ON TRUE",
+          "options": {
+            "queryReplacement": "={{ [$('Validate Rollback Request').item.json.snapshot_id] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "940e9ed6-4a6c-45b6-9855-ba1af4b8ceea",
+        "name": "Is Rollback Snapshot Found",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          896,
+          976
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Lookup Snapshot Record in Postgres').item.json.found) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "57a8155f-1a19-42e4-9db6-05f3f100246a",
+        "name": "Download Pre-Update Snapshot from MinIO",
+        "type": "n8n-nodes-base.s3",
+        "typeVersion": 1,
+        "position": [
+          1120,
+          880
+        ],
+        "parameters": {
+          "resource": "file",
+          "operation": "download",
+          "bucketName": "woo-snapshots",
+          "fileKey": "={{ $('Lookup Snapshot Record in Postgres').item.json.minio_snapshot_key }}",
+          "binaryPropertyName": "data"
+        },
+        "credentials": {
+          "s3": {
+            "id": "cred_shared_minio_s3_01",
+            "name": "Shared MinIO S3"
+          }
+        },
+        "retryOnFail": true,
+        "maxTries": 2,
+        "waitBetweenTries": 1000,
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "c96802f0-4cb6-4a5a-a36e-260e23f154a3",
+        "name": "Parse MinIO Snapshot for Restore",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1344,
+          800
+        ],
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "language": "javaScript",
+          "jsCode": "const snapMeta = $('Lookup Snapshot Record in Postgres').first().json;\nconst buf = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst text = buf.toString('utf8');\nconst doc = JSON.parse(text);\nconst products = Array.isArray(doc.products) ? doc.products : [];\nif (products.length === 0) {\n  throw new Error('MinIO snapshot ' + snapMeta.minio_snapshot_key + ' contains zero products');\n}\nconst fmtMoney = (v) => {\n  const n = Number(v);\n  if (!Number.isFinite(n)) return '0.00';\n  return (Math.round(n * 100) / 100).toFixed(2);\n};\nconst restoreUpdates = products.map((p) => ({\n  id: Number(p.id),\n  regular_price: fmtMoney(p.regular_price),\n  stock_quantity: Math.trunc(Number(p.stock_quantity || 0))\n}));\nreturn [{\n  json: {\n    snapshot_id: snapMeta.snapshot_id,\n    batch_id: snapMeta.batch_id,\n    minio_snapshot_key: snapMeta.minio_snapshot_key,\n    restore_count: restoreUpdates.length,\n    restore_batch_json: JSON.stringify({ update: restoreUpdates }),\n    rollback_execution_id: String($execution.id || '')\n  }\n}];"
+        },
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "035d2e4d-5379-456f-a571-d8826aa0bb48",
+        "name": "Restore WooCommerce Catalog Batch",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          1568,
+          736
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.WOO_API_BASE_URL || 'http://proj07-mock-woo:8107') + '/wp-json/wc/v3/products/batch' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ $('Parse MinIO Snapshot for Restore').first().json.restore_batch_json }}",
+          "options": {
+            "timeout": 20000
+          }
+        },
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1500,
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "ce82ca33-bfeb-432b-830b-677fb08c0a2b",
+        "name": "Mark Snapshot Rolled Back in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          1792,
+          656
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "UPDATE proj07_woo.import_snapshots SET status = 'rolled_back', rolled_back_at = NOW(), metadata = metadata || jsonb_build_object('rollback_reason', $2, 'rollback_actor', $3, 'rollback_execution_id', $4) WHERE snapshot_id = $1 RETURNING snapshot_id, batch_id, status, minio_snapshot_key, rolled_back_at",
+          "options": {
+            "queryReplacement": "={{ [$('Parse MinIO Snapshot for Restore').first().json.snapshot_id, $('Validate Rollback Request').item.json.reason, $('Validate Rollback Request').item.json.actor, String($execution.id)] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "18db25bf-59bd-4500-9a3b-1b217a2439dc",
+        "name": "Notify Rollback Completed",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          2016,
+          608
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_catalog_rolled_back', project: 'proj07_woo', snapshot_id: $('Parse MinIO Snapshot for Restore').first().json.snapshot_id, batch_id: $('Parse MinIO Snapshot for Restore').first().json.batch_id, minio_snapshot_key: $('Parse MinIO Snapshot for Restore').first().json.minio_snapshot_key, restored_count: $('Parse MinIO Snapshot for Restore').first().json.restore_count, reason: $('Validate Rollback Request').item.json.reason, actor: $('Validate Rollback Request').item.json.actor, rollback_execution_id: String($execution.id), timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "a4f3f07c-3e35-40cd-998e-8c90417dec6a",
+        "name": "Respond Rollback Success",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          2240,
+          608
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: true, status: 'rolled_back', snapshot_id: $('Parse MinIO Snapshot for Restore').first().json.snapshot_id, batch_id: $('Parse MinIO Snapshot for Restore').first().json.batch_id, minio_bucket: 'woo-snapshots', minio_snapshot_key: $('Parse MinIO Snapshot for Restore').first().json.minio_snapshot_key, restored_count: ($('Restore WooCommerce Catalog Batch').first().json.update || []).length, restored_products: ($('Restore WooCommerce Catalog Batch').first().json.update || []).map((p) => ({ id: p.id, sku: p.sku, regular_price: p.regular_price, stock_quantity: p.stock_quantity })), rollback_execution_id: String($execution.id) }) }}",
+          "options": {
+            "responseCode": 200
+          }
+        }
+      },
+      {
+        "id": "80883526-84a5-4ee4-a4b2-1dd1fe9afa4c",
+        "name": "Respond Snapshot Not Found",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          1120,
+          1136
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, error: 'not_found', message: 'No MinIO rollback snapshot found for snapshot_id ' + $('Validate Rollback Request').item.json.snapshot_id }) }}",
+          "options": {
+            "responseCode": 404
+          }
+        }
+      },
+      {
+        "id": "76d5db16-40bb-427a-b9ae-0c7d01803e1e",
+        "name": "Respond Rollback Validation Error",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          672,
+          1232
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, error: 'validation_error', message: 'Required field snapshot_id (or batch_id) is missing', request_schema: { snapshot_id: 'string (required)', reason: 'string (optional)', actor: 'string (optional)' } }) }}",
+          "options": {
+            "responseCode": 400
+          }
+        }
+      },
+      {
+        "id": "d3c20d22-44e8-45d7-afba-9633319970f9",
+        "name": "Respond Rollback Execution Error",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.5,
+        "position": [
+          2016,
+          1136
+        ],
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ ok: false, error: 'rollback_execution_error', message: String($json.error || $json.message || 'Rollback from MinIO snapshot failed'), rollback_execution_id: String($execution.id) }) }}",
+          "options": {
+            "responseCode": 500
+          }
+        }
+      },
+      {
+        "id": "88571c4b-5567-48b9-a36b-368b2425c299",
+        "name": "Capture Unhandled Woo Guard Error",
+        "type": "n8n-nodes-base.errorTrigger",
+        "typeVersion": 1,
+        "position": [
+          0,
+          1456
+        ],
+        "parameters": {}
+      },
+      {
+        "id": "9cc0caec-d544-4c99-b733-d4af6c1aa9bc",
+        "name": "Log Unhandled Error in Postgres",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          272,
+          1584
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "INSERT INTO proj07_woo.import_snapshots (snapshot_id, batch_id, supplier_code, status, error_details, metadata) VALUES ($1, $2, 'SYSTEM_ERROR', 'push_failed_error', $3, $4::jsonb) ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id, status",
+          "options": {
+            "queryReplacement": "={{ ['ERR-' + String($('Capture Unhandled Woo Guard Error').item.json.execution?.id || $execution.id) + '-' + String($execution.id), 'ERR-BATCH-' + String($('Capture Unhandled Woo Guard Error').item.json.execution?.id || $execution.id), String($('Capture Unhandled Woo Guard Error').item.json.execution?.error?.message || 'Unhandled Project 07 workflow error'), JSON.stringify({ failed_workflow_id: $('Capture Unhandled Woo Guard Error').item.json.workflow?.id || '', failed_workflow_name: $('Capture Unhandled Woo Guard Error').item.json.workflow?.name || '', failed_execution_id: String($('Capture Unhandled Woo Guard Error').item.json.execution?.id || ''), failed_node: $('Capture Unhandled Woo Guard Error').item.json.execution?.lastNodeExecuted || 'unknown', error_trigger_execution_id: String($execution.id) })] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "id": "8723a8ae-64bc-4cf1-a8c5-af854c83c9e6",
+        "name": "Alert Unhandled Error to Sink",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          496,
+          1584
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p07' }}",
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ event: 'woo_guard_error_trigger', project: 'proj07_woo', failed_workflow: $('Capture Unhandled Woo Guard Error').item.json.workflow?.name || '', failed_execution_id: String($('Capture Unhandled Woo Guard Error').item.json.execution?.id || ''), failed_node: $('Capture Unhandled Woo Guard Error').item.json.execution?.lastNodeExecuted || '', error_message: $('Capture Unhandled Woo Guard Error').item.json.execution?.error?.message || '', error_trigger_execution_id: String($execution.id), timestamp: $now.toISO() }) }}",
+          "options": {
+            "timeout": 6000
+          }
+        },
+        "onError": "continueRegularOutput"
+      }
+    ],
+    "connections": {
+      "When Called to Push Woo Batch": {
+        "main": [
+          [
+            {
+              "node": "Fetch Live Woo Catalog for Snapshot",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Fetch Live Woo Catalog for Snapshot": {
+        "main": [
+          [
+            {
+              "node": "Build Pre-Update Snapshot and Batch Payload",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Pre-Update Snapshot and Batch Payload": {
+        "main": [
+          [
+            {
+              "node": "Upload Pre-Update Snapshot to MinIO",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Upload Pre-Update Snapshot to MinIO": {
+        "main": [
+          [
+            {
+              "node": "Has Approved Updates to Push",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Has Approved Updates to Push": {
+        "main": [
+          [
+            {
+              "node": "Push Throttled Batch to WooCommerce",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Record Zero-Write Safe Approval",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Push Throttled Batch to WooCommerce": {
+        "main": [
+          [
+            {
+              "node": "Record Push Snapshot and Cost History",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Record Woo Push Failure in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Push Snapshot and Cost History": {
+        "main": [
+          [
+            {
+              "node": "Notify Woo Batch Push Complete",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Notify Woo Batch Push Complete": {
+        "main": [
+          [
+            {
+              "node": "Return Push Success Summary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Zero-Write Safe Approval": {
+        "main": [
+          [
+            {
+              "node": "Return Zero-Write Summary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Woo Push Failure in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Alert Woo Push Failure to Sink",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Alert Woo Push Failure to Sink": {
+        "main": [
+          [
+            {
+              "node": "Return Push Failure Summary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Receive 1-Click Rollback Webhook": {
+        "main": [
+          [
+            {
+              "node": "Validate Rollback Request",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate Rollback Request": {
+        "main": [
+          [
+            {
+              "node": "Is Rollback Request Valid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Is Rollback Request Valid": {
+        "main": [
+          [
+            {
+              "node": "Lookup Snapshot Record in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Validation Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lookup Snapshot Record in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Is Rollback Snapshot Found",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Is Rollback Snapshot Found": {
+        "main": [
+          [
+            {
+              "node": "Download Pre-Update Snapshot from MinIO",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Snapshot Not Found",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Download Pre-Update Snapshot from MinIO": {
+        "main": [
+          [
+            {
+              "node": "Parse MinIO Snapshot for Restore",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Parse MinIO Snapshot for Restore": {
+        "main": [
+          [
+            {
+              "node": "Restore WooCommerce Catalog Batch",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Restore WooCommerce Catalog Batch": {
+        "main": [
+          [
+            {
+              "node": "Mark Snapshot Rolled Back in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Snapshot Rolled Back in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Notify Rollback Completed",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Rollback Execution Error",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Notify Rollback Completed": {
+        "main": [
+          [
+            {
+              "node": "Respond Rollback Success",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Capture Unhandled Woo Guard Error": {
+        "main": [
+          [
+            {
+              "node": "Log Unhandled Error in Postgres",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Log Unhandled Error in Postgres": {
+        "main": [
+          [
+            {
+              "node": "Alert Unhandled Error to Sink",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "availableInMCP": true
+    },
+    "staticData": null,
+    "meta": {
+      "aiBuilderAssisted": true,
+      "builderVariant": "mcp"
+    },
+    "nodeGroups": [
+      {
+        "id": "f70ceba1-c34e-469f-9f75-74d59cb6d2b1",
+        "name": "Pre-Push MinIO Snapshot",
+        "nodeIds": [
+          "7f1aba2d-8682-4c24-bb12-60c6a416dadf",
+          "0fead070-eb2f-4d7e-97ca-217c7e9332f7",
+          "f22cf6de-a374-4647-a0dd-e996dda4d4cf"
+        ],
+        "description": "Fetches live Woo catalog and archives pre-update prices/stock JSON to MinIO woo-snapshots."
+      },
+      {
+        "id": "c9ed9f51-96ed-46b6-83ff-12261077eebb",
+        "name": "Record Successful Push",
+        "nodeIds": [
+          "5435051c-e1c9-4918-9c14-c18f96d9a59e",
+          "31e99886-6592-4678-b50a-99a8571289b0",
+          "d4736d61-213c-4928-beb0-b7d3a4ac4619"
+        ],
+        "description": "Persists pushed snapshot, SKU cost history, and emits completion alert to mock-sink."
+      },
+      {
+        "id": "3d397762-0327-4288-b08d-673020ced264",
+        "name": "Handle Push Failure",
+        "nodeIds": [
+          "9ffe1d84-5269-4dac-ad0f-d2a9b1d21414",
+          "8bbfa966-9b1b-4fb0-8dbf-1c703c9a6078",
+          "b11fe6f2-e45d-4132-887c-d4230cc7b1e5"
+        ],
+        "description": "Logs WooCommerce 429/5xx push exhaustion in Postgres and notifies operations sink."
+      },
+      {
+        "id": "86eac5fa-afa6-450d-896f-51790951afdf",
+        "name": "Error Trigger Handler",
+        "nodeIds": [
+          "9cc0caec-d544-4c99-b733-d4af6c1aa9bc",
+          "8723a8ae-64bc-4cf1-a8c5-af854c83c9e6"
+        ],
+        "description": "Captures unhandled Project 07 workflow failures into Postgres and alerts operations."
+      }
+    ],
+    "pinData": null,
+    "versionId": "bfd962a6-167a-45e4-bda5-309f03dc36bf",
+    "activeVersionId": "bfd962a6-167a-45e4-bda5-309f03dc36bf",
+    "versionCounter": 1,
+    "triggerCount": 1,
+    "sourceWorkflowId": null,
+    "tags": [
+      {
+        "updatedAt": "2026-11-26T04:00:15.445Z",
+        "createdAt": "2026-11-26T04:00:15.445Z",
+        "id": "xPDPA8oc8k6z2tyT",
+        "name": "subworkflow"
+      },
+      {
+        "updatedAt": "2026-11-26T04:00:15.455Z",
+        "createdAt": "2026-11-26T04:00:15.455Z",
+        "id": "ngGNfpKnGbC2stWo",
+        "name": "error-handler"
+      },
+      {
+        "updatedAt": "2026-11-26T16:04:04.813Z",
+        "createdAt": "2026-11-26T16:04:04.813Z",
+        "id": "E67HyUYoDxr9XW3D",
+        "name": "proj07"
+      },
+      {
+        "updatedAt": "2026-11-26T16:04:04.830Z",
+        "createdAt": "2026-11-26T16:04:04.830Z",
+        "id": "bOn4ETAVAOduaNwT",
+        "name": "woocommerce"
+      }
+    ],
+    "shared": [
+      {
+        "updatedAt": "2026-11-26T15:57:55.271Z",
+        "createdAt": "2026-11-26T15:57:55.271Z",
+        "role": "workflow:owner",
+        "workflowId": "l3PNvQJpHlbKpkf7",
+        "projectId": "xijPJHRZH6z7wTq3",
+        "project": {
+          "updatedAt": "2026-11-26T02:47:41.107Z",
+          "createdAt": "2026-11-26T02:19:55.645Z",
+          "id": "xijPJHRZH6z7wTq3",
+          "name": "ameer hamza <ameerhamza.ec+10@gmail.com>",
+          "type": "personal",
+          "icon": null,
+          "description": null,
+          "customTelemetryTags": [],
+          "creatorId": "8820c1ff-f529-4ec8-8c96-81b320d0ac54"
+        }
+      }
+    ],
+    "versionMetadata": {
+      "name": "Initial version",
+      "description": "Created with 31 nodes: When Called to Push Woo Batch, Fetch Live Woo Catalog for Snapshot, Build Pre-Update Snapshot and Batch Payload, Upload Pre-Update Snapshot to MinIO, Has Approved Updates to Push and 26 more"
+    }
+  }
+]

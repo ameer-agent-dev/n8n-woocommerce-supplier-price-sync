@@ -1,0 +1,22 @@
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+.shared.env
+*.key
+*.pem
+*.sig
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Backups / Transient Test Artifacts
+*.dump
+*.sql.bak
+tmp_*.json
+.DS_Store
+Thumbs.db
